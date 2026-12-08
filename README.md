@@ -48,6 +48,10 @@ Rust core and CLI (Clap), Tauri 2 desktop shell, React + TypeScript, Tailwind CS
 - [Development and testing](docs/DEVELOPMENT.md)
 - [AI agent instructions](AGENTS.md)
 
+## UI design kit
+
+[Design Kit v1.0](design/README.md) · [Interactive HTML prototype](design/prototype/index.html) (clone and open locally) · [Editable SVG mockups](design/mockups/README.md).
+
 ## License
 
 MIT is the proposed license; the repository owner should confirm licensing before public distribution.

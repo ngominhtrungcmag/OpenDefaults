@@ -13,3 +13,6 @@ History: before/after, outcome, timestamp, source and filter.
 Default Guard: notification shows prior and new app, review/restore/accept actions; opt-in monitoring.
 ## Interaction
 Do not use a dropdown that implies an unsupported OS write. Show guided action on Windows, consent prompts where applicable, pending state, refresh/verify, per-item results, retry and actionable errors. Provide loading/empty/error states and keyboard focus, accessible labels and non-color status indicators. Confirm bulk plans, allow cancellation between items and report partial completion.
+
+## Visual reference and handoff
+Use [Design Kit v1.0](../design/README.md), [tokens](../design/DESIGN-TOKENS.json), [mockups](../design/mockups/README.md) and [prototype](../design/prototype/index.html) as the visual implementation baseline. Prototype is simulated only.
