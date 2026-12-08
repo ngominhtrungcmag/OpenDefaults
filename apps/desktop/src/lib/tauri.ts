@@ -1,0 +1,17 @@
+import { invoke } from '@tauri-apps/api/core'
+import type { ApplicationRef, AssociationKey, ChangeResult, CommandError, DoctorReport, ObservedAssociation, PlatformCapabilities, PreparedPlan } from '../types/opendefaults'
+export function commandError(error: unknown): CommandError { if (error && typeof error === 'object' && 'code' in error && 'message' in error) return { code: String(error.code), message: String(error.message) }; return { code: 'platform_error', message: error instanceof Error ? error.message : 'The desktop command failed.' } }
+function ensureRuntime() { if (!(window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) throw { code: 'unavailable', message: 'Open the OpenDefaults desktop app to read your operating system settings.' } satisfies CommandError }
+async function call<T>(command: string, args?: Record<string, unknown>): Promise<T> { try { ensureRuntime(); return await invoke<T>(command, args) } catch (error) { throw commandError(error) } }
+export const tauri = {
+  getCapabilities: () => call<PlatformCapabilities>('get_capabilities'),
+  listApps: (filter?: string) => call<ApplicationRef[]>('list_apps', { filter: filter || null }),
+  listAssociations: (category?: string, search?: string) => call<ObservedAssociation[]>('list_associations', { category: category || null, search: search || null }),
+  getDefault: (key: AssociationKey) => call<ObservedAssociation>('get_default', { key }),
+  compatibleApps: (key: AssociationKey) => call<ApplicationRef[]>('compatible_apps', { key }),
+  planChange: (key: AssociationKey, appQuery: string) => call<PreparedPlan>('plan_change', { key, appQuery }),
+  applyChange: (planId: string) => call<ChangeResult>('apply_change', { planId }),
+  verifyChange: (key: AssociationKey, expected: ApplicationRef) => call<ChangeResult>('verify_change', { key, expected }),
+  openSystemSettings: (key?: AssociationKey) => call<ChangeResult>('open_system_settings', { key: key ?? null }),
+  getDoctor: () => call<DoctorReport>('get_doctor'),
+}

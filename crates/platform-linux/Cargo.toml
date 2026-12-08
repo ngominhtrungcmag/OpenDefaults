@@ -7,3 +7,6 @@ license = "MIT"
 [dependencies]
 opendefaults-core = { path = "../core" }
 chrono = { version = "0.4", features = ["serde"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

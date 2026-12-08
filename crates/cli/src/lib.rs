@@ -1,9 +1,12 @@
-use std::{ffi::OsString, io, io::Write};
+use std::{
+    ffi::OsString,
+    io::{self, BufRead, IsTerminal, Write},
+};
 
 use clap::{Parser, Subcommand};
 use opendefaults_core::{
-    ApplicationRef, AssociationKey, AssociationKind, ChangeOutcome, ChangePlan, CoreError,
-    DoctorReport, ObservedAssociation, OpenDefaultsService, PlatformAdapter,
+    ApplicationRef, AssociationKey, AssociationKind, CapabilityLevel, ChangeOutcome, ChangePlan,
+    CoreError, DoctorReport, ObservedAssociation, OpenDefaultsService, PlatformAdapter,
 };
 #[cfg(target_os = "linux")]
 use opendefaults_platform_linux::LinuxAdapter as NativeAdapter;
@@ -70,12 +73,15 @@ enum Command {
         #[arg(long)]
         compatible: bool,
     },
-    /// Preview a change to the default application.
+    /// Change the default application or preview the change with --dry-run.
     Set {
         key: String,
         app: String,
         #[arg(long)]
         dry_run: bool,
+        /// Confirm changes that affect multiple keys or require a guided system flow.
+        #[arg(long)]
+        yes: bool,
     },
     /// Inspect platform capabilities and discovery health.
     Doctor,
@@ -116,6 +122,25 @@ where
     T: Into<OsString> + Clone,
     A: PlatformAdapter,
 {
+    let stdin = io::stdin();
+    run_with_terminal_input(args, adapter, out, err, || {
+        stdin.is_terminal().then(|| stdin.lock())
+    })
+}
+
+fn run_with_terminal_input<I, T, A, B>(
+    args: I,
+    adapter: impl FnOnce() -> A,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    terminal_input: impl FnOnce() -> Option<B>,
+) -> ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+    A: PlatformAdapter,
+    B: BufRead,
+{
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(error) => {
@@ -132,7 +157,7 @@ where
     };
     let service = OpenDefaultsService::new(adapter());
     let json = cli.json;
-    match execute(&service, cli, out) {
+    match execute(&service, cli, out, err, terminal_input) {
         Ok(code) => code,
         Err(error) => {
             let result = if json {
@@ -156,10 +181,12 @@ struct GetOutput {
     compatible_apps: Option<Vec<ApplicationRef>>,
 }
 
-fn execute(
+fn execute<B: BufRead>(
     service: &OpenDefaultsService<impl PlatformAdapter>,
     cli: Cli,
     out: &mut dyn Write,
+    err: &mut dyn Write,
+    terminal_input: impl FnOnce() -> Option<B>,
 ) -> Result<ExitCode, CoreError> {
     let json = cli.json;
     match cli.command {
@@ -209,18 +236,33 @@ fn execute(
             key,
             app,
             dry_run: true,
+            ..
         } => {
             let key = AssociationKey::parse(key)?;
             let plan = service.apply_change_dry_run_only(&key, &app)?;
-            render(out, json, &plan, |out| print_plan(out, &plan))?;
+            render(out, json, &plan, |out| print_plan(out, &plan, "Dry run"))?;
         }
         Command::Set {
             key,
             app,
             dry_run: false,
+            yes,
         } => {
             let key = AssociationKey::parse(key)?;
             let plan = service.plan_change(&key, &app)?;
+            let requires_confirmation = plan.native_affected_keys.len() > 1
+                || plan.capability.write == CapabilityLevel::GuidedWrite;
+            if !yes
+                && plan.capability.write != CapabilityLevel::Unsupported
+                && requires_confirmation
+            {
+                confirm_change(&plan, json, out, err, terminal_input())?;
+            } else if requires_confirmation || !plan.warnings.is_empty() {
+                let preview: &mut dyn Write = if json { err } else { &mut *out };
+                print_plan(preview, &plan, "Preview")
+                    .and_then(|()| preview.flush())
+                    .map_err(|error| CoreError::PlatformError(error.to_string()))?;
+            }
             let result = service.apply_change(&plan)?;
             render(out, json, &result, |out| {
                 write!(out, "{:?}", result.outcome)?;
@@ -237,6 +279,36 @@ fn execute(
         }
     }
     Ok(ExitCode::Success)
+}
+
+fn confirm_change(
+    plan: &ChangePlan,
+    json: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    terminal_input: Option<impl BufRead>,
+) -> Result<(), CoreError> {
+    if json && terminal_input.is_some() {
+        render(err, false, plan, |err| print_plan(err, plan, "Preview"))?;
+    } else {
+        render(out, json, plan, |out| print_plan(out, plan, "Preview"))?;
+    }
+    let Some(mut input) = terminal_input else {
+        return Err(CoreError::InvalidInput(
+            "Change affects multiple keys or requires guided confirmation; re-run with --yes after reviewing --dry-run".into(),
+        ));
+    };
+    let mut answer = String::new();
+    out.flush()
+        .and_then(|()| write!(err, "Proceed with this change? [y/N] "))
+        .and_then(|()| err.flush())
+        .and_then(|()| input.read_line(&mut answer))
+        .map_err(|error| CoreError::PlatformError(error.to_string()))?;
+    if answer.trim().eq_ignore_ascii_case("y") || answer.trim().eq_ignore_ascii_case("yes") {
+        Ok(())
+    } else {
+        Err(CoreError::InvalidInput("Change was not confirmed".into()))
+    }
 }
 
 fn render(
@@ -279,8 +351,8 @@ fn print_association(out: &mut dyn Write, association: &ObservedAssociation) -> 
     )
 }
 
-fn print_plan(out: &mut dyn Write, plan: &ChangePlan) -> io::Result<()> {
-    writeln!(out, "Dry run for {}", display_key(&plan.key))?;
+fn print_plan(out: &mut dyn Write, plan: &ChangePlan, heading: &str) -> io::Result<()> {
+    writeln!(out, "{heading} for {}", display_key(&plan.key))?;
     if let Some(before) = &plan.observed_before {
         writeln!(out, "Current default: {}", handler_name(before))?;
     }
@@ -376,13 +448,22 @@ mod tests {
         adapter: impl FnOnce() -> A,
         args: &[&str],
     ) -> (ExitCode, String, String) {
+        command_with_input(adapter, args, None)
+    }
+
+    fn command_with_input<A: PlatformAdapter>(
+        adapter: impl FnOnce() -> A,
+        args: &[&str],
+        terminal_input: Option<&[u8]>,
+    ) -> (ExitCode, String, String) {
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let code = run(
+        let code = run_with_terminal_input(
             std::iter::once("opendefaults").chain(args.iter().copied()),
             adapter,
             &mut out,
             &mut err,
+            || terminal_input,
         );
         (
             code,
@@ -393,6 +474,16 @@ mod tests {
 
     fn json(output: &str) -> serde_json::Value {
         serde_json::from_str(output).unwrap()
+    }
+
+    fn writable_adapter(write: CapabilityLevel, affected_keys: &[&str]) -> MockPlatformAdapter {
+        let adapter = adapter();
+        let mut capabilities = adapter.capabilities().unwrap();
+        capabilities.file_associations.write = write;
+        adapter.with_capabilities(capabilities).with_plan_details(
+            affected_keys.iter().map(|key| (*key).into()).collect(),
+            vec!["Review all affected extensions".into()],
+        )
     }
 
     #[test]
@@ -440,9 +531,16 @@ mod tests {
     }
 
     #[test]
-    fn set_dry_run_prints_plan() {
-        let (code, out, _) = command(&["set", ".md", "vscode", "--dry-run", "--json"]);
+    fn set_dry_run_prints_affected_keys_and_warnings_without_applying() {
+        let (code, out, err) = command_with(
+            || {
+                writable_adapter(CapabilityLevel::DirectWrite, &["md", "markdown"])
+                    .with_apply_handler(|_| panic!("dry run must not apply"))
+            },
+            &["set", ".md", "vscode", "--dry-run", "--yes", "--json"],
+        );
         assert_eq!(code, ExitCode::Success);
+        assert!(err.is_empty());
         let plan: ChangePlan = serde_json::from_str(&out).unwrap();
         assert_eq!(plan.key, AssociationKey::extension("md"));
         assert_eq!(
@@ -450,6 +548,163 @@ mod tests {
             Some("vscode")
         );
         assert_eq!(plan.observed_before.unwrap().key, plan.key);
+        assert_eq!(plan.native_affected_keys, ["md", "markdown"]);
+        assert_eq!(plan.warnings, ["Review all affected extensions"]);
+    }
+
+    #[test]
+    fn set_requires_confirmation_for_shared_keys_or_guided_write_without_tty() {
+        for (write, affected_keys) in [
+            (CapabilityLevel::DirectWrite, &["md", "markdown"][..]),
+            (CapabilityLevel::GuidedWrite, &["md"][..]),
+        ] {
+            let (code, out, err) = command_with(
+                || {
+                    writable_adapter(write, affected_keys)
+                        .with_apply_handler(|_| panic!("unconfirmed plans must not apply"))
+                },
+                &["set", ".md", "other"],
+            );
+            assert_eq!(code, ExitCode::InvalidInput);
+            assert!(out.contains(&format!("Affected keys: {}", affected_keys.join(", "))));
+            assert!(out.contains("Warning: Review all affected extensions"));
+            assert!(err.contains("--yes"));
+        }
+    }
+
+    #[test]
+    fn set_with_yes_applies_and_maps_outcomes() {
+        for (outcome, expected) in [
+            (ChangeOutcome::Verified, ExitCode::Success),
+            (ChangeOutcome::PendingUser, ExitCode::Partial),
+            (ChangeOutcome::Conflict, ExitCode::Partial),
+            (ChangeOutcome::Unsupported, ExitCode::Unsupported),
+            (ChangeOutcome::Failed, ExitCode::Failed),
+        ] {
+            let adapter_outcome = outcome.clone();
+            let (code, out, err) = command_with(
+                || {
+                    writable_adapter(CapabilityLevel::GuidedWrite, &["md"]).with_apply_handler(
+                        move |plan| {
+                            assert_eq!(plan.desired_handler.native_id, "other.desktop");
+                            Ok(ChangeResult {
+                                outcome: adapter_outcome.clone(),
+                                observed_after: None,
+                                error: None,
+                            })
+                        },
+                    )
+                },
+                &["set", ".md", "other", "--yes", "--json"],
+            );
+            assert_eq!(code, expected);
+            assert_eq!(
+                serde_json::from_str::<ChangeResult>(&out).unwrap().outcome,
+                outcome
+            );
+            assert!(err.contains("Affected keys: md"));
+            assert!(err.contains("Warning: Review all affected extensions"));
+            assert!(!err.contains("[y/N]"));
+        }
+    }
+
+    #[test]
+    fn set_with_yes_previews_shared_keys_in_human_output() {
+        let (code, out, err) = command_with(
+            || {
+                writable_adapter(CapabilityLevel::DirectWrite, &["md", "markdown"])
+                    .with_plan_details(vec!["md".into(), "markdown".into()], vec![])
+                    .with_apply_handler(|_| {
+                        Ok(ChangeResult {
+                            outcome: ChangeOutcome::Verified,
+                            observed_after: None,
+                            error: None,
+                        })
+                    })
+            },
+            &["set", ".md", "other", "--yes"],
+        );
+        assert_eq!(code, ExitCode::Success);
+        assert!(out.ends_with("Affected keys: md, markdown\nVerified\n"));
+        assert!(err.is_empty());
+    }
+
+    #[test]
+    fn set_with_yes_previews_single_key_for_guided_write_without_warnings() {
+        let (code, out, err) = command_with(
+            || {
+                writable_adapter(CapabilityLevel::GuidedWrite, &["md"])
+                    .with_plan_details(vec!["md".into()], vec![])
+                    .with_apply_handler(|_| {
+                        Ok(ChangeResult {
+                            outcome: ChangeOutcome::PendingUser,
+                            observed_after: None,
+                            error: None,
+                        })
+                    })
+            },
+            &["set", ".md", "other", "--yes"],
+        );
+        assert_eq!(code, ExitCode::Partial);
+        assert!(out.ends_with("Affected keys: md\nPendingUser\n"));
+        assert!(err.is_empty());
+    }
+
+    #[test]
+    fn set_on_tty_requires_an_explicit_yes_and_keeps_json_parseable() {
+        for (answer, expected) in [
+            (&b"y\n"[..], ExitCode::Partial),
+            (&b"\n"[..], ExitCode::InvalidInput),
+            (&b""[..], ExitCode::InvalidInput),
+        ] {
+            let (code, out, err) = command_with_input(
+                || {
+                    writable_adapter(CapabilityLevel::GuidedWrite, &["md"]).with_apply_handler(
+                        move |_| {
+                            assert_eq!(expected, ExitCode::Partial);
+                            Ok(ChangeResult {
+                                outcome: ChangeOutcome::PendingUser,
+                                observed_after: None,
+                                error: None,
+                            })
+                        },
+                    )
+                },
+                &["set", ".md", "other", "--json"],
+                Some(answer),
+            );
+            assert_eq!(code, expected);
+            assert!(err.contains("Affected keys: md"));
+            assert!(err.contains("Warning: Review all affected extensions"));
+            assert!(err.contains("[y/N]"));
+            if code == ExitCode::Partial {
+                assert_eq!(
+                    serde_json::from_str::<ChangeResult>(&out).unwrap().outcome,
+                    ChangeOutcome::PendingUser
+                );
+            } else {
+                assert!(out.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn set_without_yes_reports_unsupported_for_shared_keys() {
+        let (code, out, err) = command_with(
+            || {
+                writable_adapter(CapabilityLevel::Unsupported, &["jpg", "jpeg"])
+                    .with_app(app("preview", "Preview"))
+                    .with_association(MockPlatformAdapter::association(
+                        AssociationKey::extension("jpg"),
+                        None,
+                    ))
+            },
+            &["set", ".jpg", "preview"],
+        );
+        assert_eq!(code, ExitCode::Unsupported);
+        assert!(out.contains("Affected keys: jpg, jpeg"));
+        assert!(out.contains("Warning: Review all affected extensions"));
+        assert!(err.is_empty());
     }
 
     #[test]
@@ -458,7 +713,10 @@ mod tests {
         assert_eq!(code, ExitCode::Unsupported);
         let result: ChangeResult = serde_json::from_str(&out).unwrap();
         assert_eq!(result.outcome, ChangeOutcome::Unsupported);
-        assert!(result.error.unwrap().contains("read-only"));
+        assert_eq!(
+            result.error.as_deref(),
+            Some("Changing this association is not supported on this platform")
+        );
         assert!(err.is_empty());
     }
 

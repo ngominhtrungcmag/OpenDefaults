@@ -2,6 +2,8 @@
 mod info_plist;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod pending;
 #[cfg(not(target_os = "macos"))]
 mod stub;
 
@@ -9,11 +11,21 @@ mod stub;
 use opendefaults_core::{AssociationKey, AssociationKind, CoreError};
 
 #[derive(Default)]
-pub struct MacOsAdapter;
+pub struct MacOsAdapter {
+    #[cfg(target_os = "macos")]
+    pending_dir: Option<std::path::PathBuf>,
+}
 
 impl MacOsAdapter {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    #[cfg(all(target_os = "macos", test))]
+    fn with_pending_dir(dir: std::path::PathBuf) -> Self {
+        Self {
+            pending_dir: Some(dir),
+        }
     }
 }
 

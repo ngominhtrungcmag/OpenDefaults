@@ -19,8 +19,7 @@ use opendefaults_core::{
 use resolver::{resolve_compatible_apps, resolve_default};
 
 const SETTINGS_NOTE: &str =
-    "Use ms-settings:defaultapps. Windows protects UserChoice through UCPD and requires user consent.";
-const READ_ONLY: &str = "OpenDefaults v0.1 is read-only.";
+    "OpenDefaults opens ms-settings:defaultapps for guided changes and never modifies protected UserChoice entries or bypasses UCPD.";
 
 #[derive(Default)]
 pub struct WindowsAdapter {
@@ -61,7 +60,7 @@ impl PlatformAdapter for WindowsAdapter {
             discovery: true,
             file_associations: guided_capability(),
             protocol_handlers: guided_capability(),
-            notes: vec![READ_ONLY.into()],
+            notes: Vec::new(),
         })
     }
 
@@ -115,12 +114,12 @@ impl PlatformAdapter for WindowsAdapter {
             observed_before: Some(self.get_default(key)?),
             native_affected_keys: vec![resolver::query_key(key)?],
             capability: guided_capability(),
-            warnings: vec![READ_ONLY.into(), SETTINGS_NOTE.into()],
+            warnings: vec!["Confirming opens Windows Settings (ms-settings:defaultapps). Select the default app there, then return to OpenDefaults and click Verify.".into()],
         })
     }
 
-    fn apply_change(&self, _plan: &ChangePlan) -> Result<ChangeResult, CoreError> {
-        self.open_system_settings(None)
+    fn apply_change(&self, plan: &ChangePlan) -> Result<ChangeResult, CoreError> {
+        self.open_system_settings(Some(&plan.key))
     }
 
     fn verify(
@@ -145,12 +144,33 @@ impl PlatformAdapter for WindowsAdapter {
 
     fn open_system_settings(
         &self,
-        _key: Option<&AssociationKey>,
+        key: Option<&AssociationKey>,
     ) -> Result<ChangeResult, CoreError> {
+        if let Some(key) = key {
+            resolver::query_key(key)?;
+        }
+        let observed_after = key.and_then(|key| self.get_default(key).ok());
+        let (outcome, message) = if self.fixture.is_some() {
+            (
+                ChangeOutcome::PendingUser,
+                "Guided Windows Settings preview: select the default app in Windows Settings, then click Verify.".into(),
+            )
+        } else {
+            match native::open_default_apps_settings() {
+                Ok(()) => (
+                    ChangeOutcome::PendingUser,
+                    "Opened Windows Default Apps settings (ms-settings:defaultapps). Select the app there, then return and click Verify.".into(),
+                ),
+                Err(error @ CoreError::Unsupported(_)) => {
+                    (ChangeOutcome::Unsupported, error.to_string())
+                }
+                Err(error) => (ChangeOutcome::Failed, error.to_string()),
+            }
+        };
         Ok(ChangeResult {
-            outcome: ChangeOutcome::Unsupported,
-            observed_after: None,
-            error: Some(READ_ONLY.into()),
+            outcome,
+            observed_after,
+            error: Some(message),
         })
     }
 }

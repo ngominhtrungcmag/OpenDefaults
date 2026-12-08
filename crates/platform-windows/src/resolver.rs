@@ -475,7 +475,27 @@ mod tests {
     }
 
     #[test]
-    fn planning_and_verification_use_fresh_shell_observations() {
+    fn capabilities_advertise_guided_changes_for_files_and_protocols() {
+        let adapter = WindowsAdapter::from_snapshot(fixture(), FixtureQuery(Ok(None)));
+        let capabilities = adapter.capabilities().unwrap();
+        for capability in [
+            capabilities.file_associations,
+            capabilities.protocol_handlers,
+        ] {
+            assert_eq!(capability.write, CapabilityLevel::GuidedWrite);
+            let notes = capability.notes.unwrap();
+            assert!(notes.contains("ms-settings:defaultapps"));
+            assert!(notes.contains("UserChoice"));
+            assert!(notes.contains("UCPD"));
+        }
+        assert!(capabilities
+            .notes
+            .iter()
+            .all(|note| !note.contains("read-only")));
+    }
+
+    #[test]
+    fn guided_changes_wait_for_the_user_and_verify_fresh_shell_observations() {
         struct ChangingShell(Arc<Mutex<Option<&'static str>>>);
 
         impl ShellAssociationQuery for ChangingShell {
@@ -495,6 +515,13 @@ mod tests {
         let plan = adapter.plan_change(&key, &expected).unwrap();
         assert_eq!(plan.native_affected_keys, [".pdf"]);
         assert_eq!(plan.capability.write, CapabilityLevel::GuidedWrite);
+        assert!(plan.warnings.iter().any(|warning| {
+            warning.contains("ms-settings:defaultapps") && warning.contains("Verify")
+        }));
+        assert!(plan
+            .warnings
+            .iter()
+            .all(|warning| !warning.contains("read-only")));
         assert_eq!(
             plan.observed_before
                 .as_ref()
@@ -505,18 +532,24 @@ mod tests {
                 .native_id,
             "Active.Pdf"
         );
+        for result in [
+            adapter.open_system_settings(Some(&key)).unwrap(),
+            adapter.apply_change(&plan).unwrap(),
+        ] {
+            assert_eq!(result.outcome, ChangeOutcome::PendingUser);
+            assert!(result.error.unwrap().contains("Verify"));
+            let observed = result.observed_after.unwrap();
+            assert_eq!(observed.key, key);
+            assert_eq!(observed.handler.unwrap().native_id, "Active.Pdf");
+        }
+        let without_key = adapter.open_system_settings(None).unwrap();
+        assert_eq!(without_key.outcome, ChangeOutcome::PendingUser);
+        assert!(without_key.observed_after.is_none());
         assert_eq!(
             adapter.verify(&key, &expected).unwrap().outcome,
             ChangeOutcome::Conflict
         );
-        assert_eq!(
-            adapter.open_system_settings(Some(&key)).unwrap().outcome,
-            ChangeOutcome::Unsupported
-        );
-        assert_eq!(
-            adapter.apply_change(&plan).unwrap().outcome,
-            ChangeOutcome::Unsupported
-        );
+        assert_eq!(*current.lock().unwrap(), Some("Active.Pdf"));
 
         *current.lock().unwrap() = Some("msedgehtm");
         assert_eq!(
@@ -541,6 +574,10 @@ mod tests {
                 adapter.get_default(&key),
                 Err(CoreError::InvalidInput(_))
             ));
+            assert!(matches!(
+                adapter.open_system_settings(Some(&key)),
+                Err(CoreError::InvalidInput(_))
+            ));
         }
     }
 
@@ -556,9 +593,9 @@ mod tests {
             adapter.list_apps(),
             Err(CoreError::Unsupported(_))
         ));
-        assert_eq!(
-            adapter.open_system_settings(None).unwrap().outcome,
-            ChangeOutcome::Unsupported
-        );
+        let key = AssociationKey::extension("pdf");
+        let result = adapter.open_system_settings(Some(&key)).unwrap();
+        assert_eq!(result.outcome, ChangeOutcome::Unsupported);
+        assert!(result.observed_after.is_none());
     }
 }

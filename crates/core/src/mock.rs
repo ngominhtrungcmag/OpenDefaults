@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use chrono::DateTime;
 
 use crate::{
@@ -6,12 +8,18 @@ use crate::{
     PlatformAdapter, PlatformCapabilities, PlatformKind,
 };
 
+type ApplyHandler = dyn Fn(&ChangePlan) -> Result<ChangeResult, CoreError> + Send + Sync;
+
 #[derive(Clone)]
 pub struct MockPlatformAdapter {
     capabilities: PlatformCapabilities,
     apps: Vec<ApplicationRef>,
     associations: Vec<ObservedAssociation>,
     checks: Vec<DiagnosticCheck>,
+    native_affected_keys: Option<Vec<String>>,
+    warnings: Vec<String>,
+    apply_handler: Option<Arc<ApplyHandler>>,
+    settings_result: Option<ChangeResult>,
 }
 
 impl Default for MockPlatformAdapter {
@@ -39,6 +47,10 @@ impl MockPlatformAdapter {
             apps: Vec::new(),
             associations: Vec::new(),
             checks: Vec::new(),
+            native_affected_keys: None,
+            warnings: Vec::new(),
+            apply_handler: None,
+            settings_result: None,
         }
     }
 
@@ -65,6 +77,29 @@ impl MockPlatformAdapter {
 
     pub fn with_check(mut self, check: DiagnosticCheck) -> Self {
         self.checks.push(check);
+        self
+    }
+
+    pub fn with_plan_details(
+        mut self,
+        native_affected_keys: Vec<String>,
+        warnings: Vec<String>,
+    ) -> Self {
+        self.native_affected_keys = Some(native_affected_keys);
+        self.warnings = warnings;
+        self
+    }
+
+    pub fn with_apply_handler(
+        mut self,
+        handler: impl Fn(&ChangePlan) -> Result<ChangeResult, CoreError> + Send + Sync + 'static,
+    ) -> Self {
+        self.apply_handler = Some(Arc::new(handler));
+        self
+    }
+
+    pub fn with_settings_result(mut self, result: ChangeResult) -> Self {
+        self.settings_result = Some(result);
         self
     }
 
@@ -144,13 +179,19 @@ impl PlatformAdapter for MockPlatformAdapter {
             key: key.clone(),
             desired_handler: app.clone(),
             observed_before,
-            native_affected_keys: vec![key.value.clone()],
+            native_affected_keys: self
+                .native_affected_keys
+                .clone()
+                .unwrap_or_else(|| vec![key.value.clone()]),
             capability: capability.clone(),
-            warnings: Vec::new(),
+            warnings: self.warnings.clone(),
         })
     }
 
-    fn apply_change(&self, _plan: &ChangePlan) -> Result<ChangeResult, CoreError> {
+    fn apply_change(&self, plan: &ChangePlan) -> Result<ChangeResult, CoreError> {
+        if let Some(handler) = &self.apply_handler {
+            return handler(plan);
+        }
         Ok(ChangeResult {
             outcome: ChangeOutcome::Unsupported,
             observed_after: None,
@@ -183,6 +224,9 @@ impl PlatformAdapter for MockPlatformAdapter {
         &self,
         _key: Option<&AssociationKey>,
     ) -> Result<ChangeResult, CoreError> {
+        if let Some(result) = &self.settings_result {
+            return Ok(result.clone());
+        }
         Ok(ChangeResult {
             outcome: ChangeOutcome::Unsupported,
             observed_after: None,

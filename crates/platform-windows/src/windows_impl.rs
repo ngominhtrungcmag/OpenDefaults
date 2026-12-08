@@ -6,7 +6,7 @@ use opendefaults_core::{
     well_known_types, AssociationKey, AssociationKind, CoreError, ObservedAssociation,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND, RPC_E_CHANGED_MODE,
 };
@@ -19,9 +19,10 @@ use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ,
 };
 use windows::Win32::UI::Shell::{
-    ApplicationAssociationRegistration, IApplicationAssociationRegistration, AL_EFFECTIVE,
-    AT_FILEEXTENSION, AT_URLPROTOCOL,
+    ApplicationAssociationRegistration, IApplicationAssociationRegistration, ShellExecuteW,
+    AL_EFFECTIVE, AT_FILEEXTENSION, AT_URLPROTOCOL,
 };
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 struct WindowsShellQuery;
 
@@ -100,6 +101,28 @@ pub(crate) fn os_version() -> Result<String, CoreError> {
             || "unknown".into(),
             |build| format!("Windows build {build}"),
         ))
+}
+
+pub fn open_default_apps_settings() -> Result<(), CoreError> {
+    // The verb and URI are static, NUL-terminated strings.
+    let status = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("ms-settings:defaultapps"),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = status.0 as isize;
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(CoreError::PlatformError(format!(
+            "Could not open Windows Default Apps settings (ShellExecuteW returned {code})"
+        )))
+    }
 }
 
 pub(crate) fn read_discovery(

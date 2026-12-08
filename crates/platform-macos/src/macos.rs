@@ -2,12 +2,15 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Mutex};
+use std::time::Duration;
 
+use block2::RcBlock;
 use chrono::Utc;
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::{available, sel};
 use objc2_app_kit::NSWorkspace;
-use objc2_foundation::{NSObjectProtocol, NSProcessInfo, NSString, NSURL};
+use objc2_foundation::{NSError, NSObjectProtocol, NSProcessInfo, NSString, NSURL};
 use objc2_uniform_type_identifiers::{UTTagClassFilenameExtension, UTType};
 use opendefaults_core::{
     well_known_types, ApplicationRef, AssociationKey, AssociationKind, Capability, CapabilityLevel,
@@ -15,24 +18,77 @@ use opendefaults_core::{
     ObservedAssociation, PlatformAdapter, PlatformCapabilities, PlatformKind,
 };
 
+use crate::pending::{marker_path, MarkerLock};
 use crate::{info_plist::parse_info_plist, typed_key, MacOsAdapter};
 
-const READ_ONLY: &str = "write operations are not enabled in v0.1 (read-only foundation)";
+const WRITE_UNSUPPORTED: &str = "changing defaults requires macOS 12 or later";
+const APP_MISSING: &str = "could not resolve the target application's .app bundle";
+const PENDING_CONFLICT: &str =
+    "Another default-application change for this type is still pending OS completion";
+const SHARED_TYPE_WARNING: &str = "This change affects every extension mapped to the same UTType";
 
-fn read_only_capability(read: bool) -> Capability {
+fn capability(protocol: bool) -> Capability {
+    let modern = available!(macos = 12.0);
     Capability {
-        read,
-        write: CapabilityLevel::Unsupported,
-        notes: Some(READ_ONLY.into()),
+        read: protocol || modern,
+        write: if modern {
+            CapabilityLevel::DirectWrite
+        } else {
+            CapabilityLevel::Unsupported
+        },
+        notes: Some(if !modern {
+            WRITE_UNSUPPORTED
+        } else if protocol {
+            "macOS may prompt for consent to change the handler for a URL scheme"
+        } else {
+            "macOS may prompt for consent. Changing a shared UTType affects all extensions mapped to it"
+        }.into()),
     }
 }
 
-fn unsupported_change() -> ChangeResult {
+fn change_result(
+    outcome: ChangeOutcome,
+    observed_after: Option<ObservedAssociation>,
+    message: impl Into<String>,
+) -> ChangeResult {
     ChangeResult {
-        outcome: ChangeOutcome::Unsupported,
-        observed_after: None,
-        error: Some(READ_ONLY.into()),
+        outcome,
+        observed_after,
+        error: Some(message.into()),
     }
+}
+
+fn handler_id(observed: &ObservedAssociation) -> Option<&str> {
+    observed.handler.as_ref().map(|app| app.native_id.as_str())
+}
+
+fn handler_matches(observed: &ObservedAssociation, native_id: &str) -> bool {
+    handler_id(observed).is_some_and(|id| id.eq_ignore_ascii_case(native_id))
+}
+
+fn observed_matches(before: &ObservedAssociation, current: &ObservedAssociation) -> bool {
+    match (
+        before.handler.as_ref().map(|app| app.native_id.as_str()),
+        current.handler.as_ref().map(|app| app.native_id.as_str()),
+    ) {
+        (Some(before), Some(current)) => before.eq_ignore_ascii_case(current),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn pending_directory(adapter: &MacOsAdapter) -> Result<PathBuf, CoreError> {
+    if let Some(dir) = &adapter.pending_dir {
+        return Ok(dir.clone());
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|home| Path::new(home).is_absolute())
+        .ok_or_else(|| {
+            CoreError::Unsupported(
+                "HOME must be an absolute user directory for safe pending-change tracking".into(),
+            )
+        })?;
+    Ok(Path::new(&home).join("Library/Caches/org.opendefaults/pending"))
 }
 
 fn read_app(bundle: &Path) -> Result<ApplicationRef, CoreError> {
@@ -105,6 +161,24 @@ impl WorkspaceQuery {
     }
 }
 
+fn canonical_marker_key(query: &WorkspaceQuery) -> Result<String, CoreError> {
+    match query {
+        WorkspaceQuery::ContentType(kind) => Ok(kind.identifier().to_string()),
+        WorkspaceQuery::Protocol(url) => url
+            .scheme()
+            .map(|scheme| scheme.to_string().to_ascii_lowercase())
+            .ok_or_else(|| CoreError::InvalidInput("protocol URL has no scheme".into())),
+    }
+}
+
+fn bundle_url(app: &ApplicationRef) -> Result<Retained<NSURL>, CoreError> {
+    autoreleasepool(|_| {
+        NSWorkspace::sharedWorkspace()
+            .URLForApplicationWithBundleIdentifier(&NSString::from_str(&app.native_id))
+            .ok_or_else(|| CoreError::NotFound(APP_MISSING.into()))
+    })
+}
+
 impl PlatformAdapter for MacOsAdapter {
     fn platform(&self) -> PlatformKind {
         PlatformKind::MacOs
@@ -120,8 +194,24 @@ impl PlatformAdapter for MacOsAdapter {
                     .to_string()
             }),
             discovery: true,
-            file_associations: read_only_capability(modern_queries),
-            protocol_handlers: read_only_capability(true),
+            file_associations: Capability {
+                read: modern_queries,
+                write: if modern_queries {
+                    CapabilityLevel::DirectWrite
+                } else {
+                    CapabilityLevel::Unsupported
+                },
+                notes: (!modern_queries).then(|| WRITE_UNSUPPORTED.into()),
+            },
+            protocol_handlers: Capability {
+                read: true,
+                write: if modern_queries {
+                    CapabilityLevel::DirectWrite
+                } else {
+                    CapabilityLevel::Unsupported
+                },
+                notes: (!modern_queries).then(|| WRITE_UNSUPPORTED.into()),
+            },
             notes: if modern_queries {
                 Vec::new()
             } else {
@@ -251,18 +341,150 @@ impl PlatformAdapter for MacOsAdapter {
                 });
             }
         }
+        let has_shared_type = affected.len() > 1 && key.kind != AssociationKind::Protocol;
         Ok(ChangePlan {
             key: key.clone(),
             desired_handler: app.clone(),
             observed_before: Some(observed_before),
             native_affected_keys: affected.into_iter().collect(),
-            capability: read_only_capability(true),
-            warnings: vec![READ_ONLY.into()],
+            capability: capability(key.kind == AssociationKind::Protocol),
+            warnings: {
+                let mut warnings = Vec::new();
+                if has_shared_type {
+                    warnings.push(SHARED_TYPE_WARNING.into());
+                }
+                if bundle_url(app).is_err() {
+                    warnings.push(APP_MISSING.into());
+                }
+                warnings
+            },
         })
     }
 
-    fn apply_change(&self, _plan: &ChangePlan) -> Result<ChangeResult, CoreError> {
-        Ok(unsupported_change())
+    fn apply_change(&self, plan: &ChangePlan) -> Result<ChangeResult, CoreError> {
+        if !available!(macos = 12.0) {
+            return Ok(change_result(
+                ChangeOutcome::Unsupported,
+                None,
+                WRITE_UNSUPPORTED,
+            ));
+        }
+        let query = WorkspaceQuery::resolve(&plan.key)?
+            .ok_or_else(|| CoreError::Unsupported("association has no native type".into()))?;
+        let canonical_key = canonical_marker_key(&query)?;
+        let is_protocol = plan.key.kind == AssociationKind::Protocol;
+        let dir = match pending_directory(self) {
+            Ok(dir) => dir,
+            Err(error) => {
+                return Ok(change_result(
+                    ChangeOutcome::Unsupported,
+                    None,
+                    error.to_string(),
+                ));
+            }
+        };
+        let path = marker_path(&dir, is_protocol, &canonical_key);
+        let lock = MarkerLock::acquire(&path)?;
+        let current = self.get_default(&plan.key)?;
+        if plan
+            .observed_before
+            .as_ref()
+            .is_some_and(|before| !observed_matches(before, &current))
+        {
+            return Ok(change_result(
+                ChangeOutcome::Conflict,
+                Some(current),
+                "Default changed since plan was prepared; refresh and preview again",
+            ));
+        }
+        if lock.read()?.is_some_and(|marker| {
+            !handler_matches(&current, &marker.expected_native_id) && marker.is_active()
+        }) {
+            return Ok(change_result(
+                ChangeOutcome::Conflict,
+                Some(current),
+                PENDING_CONFLICT,
+            ));
+        }
+        let application_url = match bundle_url(&plan.desired_handler) {
+            Ok(url) => url,
+            Err(error) => {
+                return Ok(change_result(
+                    ChangeOutcome::Failed,
+                    Some(current),
+                    error.to_string(),
+                ));
+            }
+        };
+        let Some(request) = lock.reserve(&plan.key.value, &plan.desired_handler.native_id)? else {
+            return Ok(change_result(
+                ChangeOutcome::Conflict,
+                Some(current),
+                PENDING_CONFLICT,
+            ));
+        };
+        drop(lock);
+
+        let (sender, receiver) = mpsc::channel();
+        // Keep the reservation with the completion block if the caller times out.
+        let request = Mutex::new(Some(request));
+        let callback = RcBlock::new(move |error: *mut NSError| {
+            let request = request
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            let Some(request) = request else {
+                return;
+            };
+            let callback_error = if error.is_null() {
+                None
+            } else {
+                Some(unsafe { (*error).localizedDescription().to_string() })
+            };
+            let cleanup_error = request.finish().err();
+            let message = callback_error.or_else(|| cleanup_error.map(|error| error.to_string()));
+            let _ = sender.send(message);
+        });
+        autoreleasepool(|_| {
+            let workspace = NSWorkspace::sharedWorkspace();
+            match query {
+                WorkspaceQuery::ContentType(kind) => workspace
+                    .setDefaultApplicationAtURL_toOpenContentType_completionHandler(
+                        &application_url,
+                        &kind,
+                        Some(&callback),
+                    ),
+                WorkspaceQuery::Protocol(_) => workspace
+                    .setDefaultApplicationAtURL_toOpenURLsWithScheme_completionHandler(
+                        &application_url,
+                        &NSString::from_str(&canonical_key),
+                        Some(&callback),
+                    ),
+            }
+        });
+
+        match receiver.recv_timeout(Duration::from_secs(30)) {
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(change_result(
+                ChangeOutcome::PendingUser,
+                Some(current),
+                "macOS is waiting for user consent to complete the change",
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Ok(change_result(
+                ChangeOutcome::Unknown,
+                Some(current),
+                "macOS did not report the result of the change",
+            )),
+            Ok(Some(error)) => Ok(change_result(ChangeOutcome::Failed, Some(current), error)),
+            Ok(None) => {
+                let result = self.verify(&plan.key, &plan.desired_handler)?;
+                if result.outcome == ChangeOutcome::Verified {
+                    Ok(result)
+                } else {
+                    std::thread::sleep(Duration::from_millis(150));
+                    self.verify(&plan.key, &plan.desired_handler)
+                }
+            }
+        }
     }
 
     fn verify(
@@ -271,10 +493,28 @@ impl PlatformAdapter for MacOsAdapter {
         expected: &ApplicationRef,
     ) -> Result<ChangeResult, CoreError> {
         let observed = self.get_default(key)?;
-        let matches = observed
-            .handler
-            .as_ref()
-            .is_some_and(|handler| handler.native_id.eq_ignore_ascii_case(&expected.native_id));
+        let matches = handler_matches(&observed, &expected.native_id);
+        if let Some(native_key) = observed.native_type.as_deref().filter(|_| matches) {
+            if let Ok(dir) = pending_directory(self) {
+                let path = marker_path(&dir, key.kind == AssociationKind::Protocol, native_key);
+                if path.is_file() {
+                    if let Ok(lock) = MarkerLock::acquire(&path) {
+                        if let Ok(Some(marker)) = lock.read() {
+                            if marker.target_key.eq_ignore_ascii_case(&key.value)
+                                && marker
+                                    .expected_native_id
+                                    .eq_ignore_ascii_case(&expected.native_id)
+                                && self.get_default(key).is_ok_and(|current| {
+                                    handler_matches(&current, &expected.native_id)
+                                })
+                            {
+                                let _ = lock.remove_if_matches(&marker.request_id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Ok(ChangeResult {
             outcome: if matches {
                 ChangeOutcome::Verified
@@ -292,7 +532,29 @@ impl PlatformAdapter for MacOsAdapter {
         &self,
         _key: Option<&AssociationKey>,
     ) -> Result<ChangeResult, CoreError> {
-        Ok(unsupported_change())
+        if !available!(macos = 12.0) {
+            return Ok(change_result(
+                ChangeOutcome::Unsupported,
+                None,
+                WRITE_UNSUPPORTED,
+            ));
+        }
+        let url = NSURL::URLWithString(&NSString::from_str("x-apple.systempreferences:"))
+            .ok_or_else(|| CoreError::InvalidInput("invalid System Settings URL".into()))?;
+        let opened = autoreleasepool(|_| NSWorkspace::sharedWorkspace().openURL(&url));
+        Ok(if opened {
+            change_result(
+                ChangeOutcome::PendingUser,
+                None,
+                "System Settings was opened for the default application change",
+            )
+        } else {
+            change_result(
+                ChangeOutcome::Failed,
+                None,
+                "could not open System Settings",
+            )
+        })
     }
 
     fn doctor_checks(&self) -> Vec<DiagnosticCheck> {
@@ -334,15 +596,94 @@ impl PlatformAdapter for MacOsAdapter {
 
 #[cfg(test)]
 mod tests {
-    use crate::MacOsAdapter;
-    use opendefaults_core::{
-        well_known_types, AssociationKey, CapabilityLevel, ChangeOutcome, Confidence, CoreError,
-        PlatformAdapter, PlatformKind,
-    };
+    use super::*;
+    use crate::pending::TestDir;
+
+    #[test]
+    fn pending_directory_rejects_invalid_home() {
+        const CHILD: &str = "OPENDEFAULTS_TEST_PENDING_DIRECTORY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let error = pending_directory(&MacOsAdapter::new()).unwrap_err();
+            assert!(matches!(
+                error,
+                CoreError::Unsupported(message)
+                    if message == "HOME must be an absolute user directory for safe pending-change tracking"
+            ));
+            let dir = PathBuf::from("test-pending");
+            let adapter = MacOsAdapter::with_pending_dir(dir.clone());
+            assert_eq!(pending_directory(&adapter).unwrap(), dir);
+            return;
+        }
+
+        let test_binary = std::env::current_exe().unwrap();
+        for home in [None, Some(""), Some("relative-home")] {
+            let mut command = std::process::Command::new(&test_binary);
+            command
+                .args([
+                    "--exact",
+                    "macos::tests::pending_directory_rejects_invalid_home",
+                ])
+                .env(CHILD, "1");
+            if let Some(home) = home {
+                command.env("HOME", home);
+            } else {
+                command.env_remove("HOME");
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "HOME={home:?}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn verifies_real_default_without_home_but_rejects_apply() {
+        const CHILD: &str = "OPENDEFAULTS_TEST_VERIFY_WITHOUT_HOME_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(std::env::var_os("HOME").is_none());
+            let adapter = MacOsAdapter::new();
+            let key = AssociationKey::extension("txt");
+            let expected = adapter
+                .get_default(&key)
+                .unwrap()
+                .handler
+                .expect("macOS has a plain text handler");
+            let plan = adapter.plan_change(&key, &expected).unwrap();
+            assert_eq!(
+                adapter.apply_change(&plan).unwrap().outcome,
+                ChangeOutcome::Unsupported
+            );
+            assert_eq!(
+                adapter.verify(&key, &expected).unwrap().outcome,
+                ChangeOutcome::Verified
+            );
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "macos::tests::verifies_real_default_without_home_but_rejects_apply",
+            ])
+            .env(CHILD, "1")
+            .env_remove("HOME")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 
     #[test]
     fn discovers_apps_and_inspects_real_defaults_read_only() {
-        let adapter = MacOsAdapter::new();
+        let dir = TestDir::new();
+        let adapter = MacOsAdapter::with_pending_dir(dir.0.clone());
         let apps = adapter.list_apps().unwrap();
         assert!(!apps.is_empty());
         assert!(apps
@@ -354,11 +695,11 @@ mod tests {
         assert!(capabilities.file_associations.read && capabilities.protocol_handlers.read);
         assert_eq!(
             capabilities.file_associations.write,
-            CapabilityLevel::Unsupported
+            CapabilityLevel::DirectWrite
         );
         assert_eq!(
             capabilities.protocol_handlers.write,
-            CapabilityLevel::Unsupported
+            CapabilityLevel::DirectWrite
         );
 
         let key = AssociationKey::extension("txt");
@@ -401,7 +742,7 @@ mod tests {
             .native_affected_keys
             .iter()
             .any(|key| key == native_type));
-        assert_eq!(plan.capability.write, CapabilityLevel::Unsupported);
+        assert_eq!(plan.capability.write, CapabilityLevel::DirectWrite);
         assert_eq!(adapter.get_default(&key).unwrap().handler, before.handler);
         let mut expected = app.clone();
         expected.native_id.make_ascii_uppercase();

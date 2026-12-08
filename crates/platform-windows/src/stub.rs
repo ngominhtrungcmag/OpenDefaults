@@ -9,6 +9,12 @@ pub(crate) fn get_default(_key: &AssociationKey) -> Result<ObservedAssociation, 
     unsupported()
 }
 
+pub fn open_default_apps_settings() -> Result<(), CoreError> {
+    Err(CoreError::Unsupported(
+        "Windows Default Apps settings require Windows".into(),
+    ))
+}
+
 pub(crate) fn read_discovery(
     _query: Option<(&AssociationKind, &str)>,
 ) -> Result<WindowsRegistrySnapshot, CoreError> {

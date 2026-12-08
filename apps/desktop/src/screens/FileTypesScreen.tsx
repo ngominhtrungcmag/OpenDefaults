@@ -1,0 +1,14 @@
+import { AssociationTable } from '../components/AssociationTable'
+import type { OpenPicker } from '../components/AppPicker'
+import { CategoryTabs } from '../components/CategoryTabs'
+import { SearchField } from '../components/SearchField'
+
+export function FileTypesScreen({ openPicker }: { openPicker: OpenPicker }) {
+  return <>
+    <h1 id="page-title">File Types</h1>
+    <p className="page-description">Find and manage file associations</p>
+    <SearchField label="Search file types" />
+    <CategoryTabs />
+    <AssociationTable kind="Extension" openPicker={openPicker} />
+  </>
+}

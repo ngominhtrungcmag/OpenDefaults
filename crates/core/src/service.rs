@@ -1,17 +1,23 @@
+use std::sync::Mutex;
+
 use crate::redact::redact_diagnostic;
 use crate::{
-    resolve_app_query, ApplicationRef, AssociationKey, AssociationKind, ChangeOutcome, ChangePlan,
-    ChangeResult, CoreError, DoctorReport, ObservedAssociation, PlatformAdapter,
-    PlatformCapabilities, PlatformKind,
+    resolve_app_query, ApplicationRef, AssociationKey, AssociationKind, CapabilityLevel,
+    ChangeOutcome, ChangePlan, ChangeResult, CoreError, DoctorReport, ObservedAssociation,
+    PlatformAdapter, PlatformCapabilities, PlatformKind,
 };
 
 pub struct OpenDefaultsService<A: PlatformAdapter> {
     adapter: A,
+    mutation_lock: Mutex<()>,
 }
 
 impl<A: PlatformAdapter> OpenDefaultsService<A> {
     pub fn new(adapter: A) -> Self {
-        Self { adapter }
+        Self {
+            adapter,
+            mutation_lock: Mutex::new(()),
+        }
     }
 
     pub fn capabilities(&self) -> Result<PlatformCapabilities, CoreError> {
@@ -99,12 +105,58 @@ impl<A: PlatformAdapter> OpenDefaultsService<A> {
         self.plan_change(key, app_query)
     }
 
-    pub fn apply_change(&self, _plan: &ChangePlan) -> Result<ChangeResult, CoreError> {
-        Ok(ChangeResult {
-            outcome: ChangeOutcome::Unsupported,
-            observed_after: None,
-            error: Some("OpenDefaults v0.1 is read-only".into()),
-        })
+    pub fn apply_change(&self, plan: &ChangePlan) -> Result<ChangeResult, CoreError> {
+        plan.key.validate()?;
+        if plan.desired_handler.native_id.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "desired handler native ID must not be empty".into(),
+            ));
+        }
+
+        let _guard = self.mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.adapter.get_default(&plan.key)?;
+        if plan.capability.write == CapabilityLevel::Unsupported {
+            return Ok(ChangeResult {
+                outcome: ChangeOutcome::Unsupported,
+                observed_after: Some(current),
+                error: plan.capability.notes.clone().or_else(|| {
+                    Some("Changing this association is not supported on this platform".into())
+                }),
+            });
+        }
+        if let Some(before) = &plan.observed_before {
+            let before_id = before.handler.as_ref().map(|app| app.native_id.as_str());
+            let current_id = current.handler.as_ref().map(|app| app.native_id.as_str());
+            let matches = match (before_id, current_id) {
+                (Some(before), Some(current)) => match self.adapter.platform() {
+                    PlatformKind::Linux => before == current,
+                    _ => before.eq_ignore_ascii_case(current),
+                },
+                (None, None) => true,
+                _ => false,
+            };
+            if !matches {
+                return Ok(ChangeResult {
+                    outcome: ChangeOutcome::Conflict,
+                    observed_after: Some(current),
+                    error: Some(
+                        "Default changed since plan was prepared; refresh and preview again".into(),
+                    ),
+                });
+            }
+        }
+        self.adapter.apply_change(plan)
+    }
+
+    pub fn open_system_settings(
+        &self,
+        key: Option<&AssociationKey>,
+    ) -> Result<ChangeResult, CoreError> {
+        if let Some(key) = key {
+            key.validate()?;
+        }
+        let _guard = self.mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.adapter.open_system_settings(key)
     }
 
     pub fn verify(
@@ -257,6 +309,172 @@ mod tests {
             service.plan_change(&AssociationKey::extension("/path"), "editor"),
             Err(CoreError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn apply_change_rejects_stale_plans_before_calling_adapter() {
+        let key = AssociationKey::extension("md");
+        let editor = app("code.desktop", "Editor");
+        let current = MockPlatformAdapter::association(key.clone(), Some(editor.clone()));
+        let adapter = MockPlatformAdapter::new()
+            .with_association(current.clone())
+            .with_apply_handler(|_| panic!("stale plans must not reach the adapter"));
+        let mut plan = adapter.plan_change(&key, &editor).unwrap();
+        plan.capability.write = CapabilityLevel::DirectWrite;
+        let service = OpenDefaultsService::new(adapter);
+        for handler in [Some(app("viewer.desktop", "Viewer")), None] {
+            plan.observed_before = Some(MockPlatformAdapter::association(key.clone(), handler));
+            let result = service.apply_change(&plan).unwrap();
+            assert_eq!(result.outcome, ChangeOutcome::Conflict);
+            assert_eq!(result.observed_after.as_ref(), Some(&current));
+            assert_eq!(
+                result.error.as_deref(),
+                Some("Default changed since plan was prepared; refresh and preview again")
+            );
+        }
+    }
+
+    #[test]
+    fn apply_change_rejects_linux_default_with_different_native_id_case() {
+        let key = AssociationKey::extension("md");
+        let editor = app("editor.desktop", "Editor");
+        let current = MockPlatformAdapter::association(key.clone(), Some(editor.clone()));
+        let adapter = MockPlatformAdapter::new()
+            .with_platform(PlatformKind::Linux, "fixture")
+            .with_association(current.clone())
+            .with_apply_handler(|_| panic!("stale plans must not reach the adapter"));
+        let mut plan = adapter.plan_change(&key, &editor).unwrap();
+        plan.capability.write = CapabilityLevel::DirectWrite;
+        plan.observed_before = Some(MockPlatformAdapter::association(
+            key,
+            Some(app("Editor.desktop", "Editor")),
+        ));
+
+        let result = OpenDefaultsService::new(adapter)
+            .apply_change(&plan)
+            .unwrap();
+        assert_eq!(result.outcome, ChangeOutcome::Conflict);
+        assert_eq!(result.observed_after, Some(current));
+    }
+
+    #[test]
+    fn apply_change_reports_unsupported_with_current_default() {
+        let key = AssociationKey::extension("md");
+        let editor = app("code.desktop", "Editor");
+        let current = MockPlatformAdapter::association(key.clone(), None);
+        let adapter = MockPlatformAdapter::new()
+            .with_association(current.clone())
+            .with_apply_handler(|_| panic!("unsupported plans must not reach the adapter"));
+        let mut plan = adapter.plan_change(&key, &editor).unwrap();
+        let service = OpenDefaultsService::new(adapter);
+        for (notes, message) in [
+            (
+                None,
+                "Changing this association is not supported on this platform",
+            ),
+            (Some("Read-only adapter"), "Read-only adapter"),
+        ] {
+            plan.capability.notes = notes.map(str::to_owned);
+            let result = service.apply_change(&plan).unwrap();
+            assert_eq!(result.outcome, ChangeOutcome::Unsupported);
+            assert_eq!(result.observed_after.as_ref(), Some(&current));
+            assert_eq!(result.error.as_deref(), Some(message));
+        }
+    }
+
+    #[test]
+    fn apply_change_reports_unsupported_when_default_changed() {
+        let key = AssociationKey::extension("md");
+        let editor = app("code.desktop", "Editor");
+        let previous = MockPlatformAdapter::association(key.clone(), None);
+        let plan = MockPlatformAdapter::new()
+            .with_association(previous)
+            .plan_change(&key, &editor)
+            .unwrap();
+        let current = MockPlatformAdapter::association(key, Some(editor));
+        let adapter = MockPlatformAdapter::new()
+            .with_association(current.clone())
+            .with_apply_handler(|_| panic!("unsupported plans must not reach the adapter"));
+
+        let result = OpenDefaultsService::new(adapter)
+            .apply_change(&plan)
+            .unwrap();
+        assert_eq!(result.outcome, ChangeOutcome::Unsupported);
+        assert_eq!(result.observed_after, Some(current));
+    }
+
+    #[test]
+    fn apply_change_delegates_matching_direct_and_guided_plans() {
+        let key = AssociationKey::extension("md");
+        let editor = app("code.desktop", "Editor");
+        let adapter = MockPlatformAdapter::new().with_association(
+            MockPlatformAdapter::association(key.clone(), Some(editor.clone())),
+        );
+        let mut plan = adapter.plan_change(&key, &editor).unwrap();
+        plan.observed_before = Some(MockPlatformAdapter::association(
+            key,
+            Some(app("CODE.DESKTOP", "Previous name")),
+        ));
+        for (capability, outcome) in [
+            (CapabilityLevel::DirectWrite, ChangeOutcome::Verified),
+            (CapabilityLevel::GuidedWrite, ChangeOutcome::PendingUser),
+        ] {
+            plan.capability.write = capability;
+            let expected_plan = plan.clone();
+            let expected_result = ChangeResult {
+                outcome,
+                observed_after: None,
+                error: None,
+            };
+            let result = expected_result.clone();
+            let service =
+                OpenDefaultsService::new(adapter.clone().with_apply_handler(move |plan| {
+                    assert_eq!(plan, &expected_plan);
+                    Ok(result.clone())
+                }));
+            assert_eq!(service.apply_change(&plan).unwrap(), expected_result);
+        }
+    }
+
+    #[test]
+    fn apply_change_validates_key_and_native_id_before_reading_default() {
+        let adapter = MockPlatformAdapter::new();
+        let service = OpenDefaultsService::new(adapter.clone());
+        for (key, native_id) in [
+            (AssociationKey::extension("/path"), "code.desktop"),
+            (AssociationKey::extension("md"), " \t"),
+        ] {
+            let plan = adapter
+                .plan_change(&key, &app(native_id, "Editor"))
+                .unwrap();
+            assert!(matches!(
+                service.apply_change(&plan),
+                Err(CoreError::InvalidInput(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn open_system_settings_validates_key_and_delegates() {
+        let expected = ChangeResult {
+            outcome: ChangeOutcome::PendingUser,
+            observed_after: None,
+            error: None,
+        };
+        let service = OpenDefaultsService::new(
+            MockPlatformAdapter::new().with_settings_result(expected.clone()),
+        );
+        assert!(matches!(
+            service.open_system_settings(Some(&AssociationKey::protocol("1invalid"))),
+            Err(CoreError::InvalidInput(_))
+        ));
+        assert_eq!(
+            service
+                .open_system_settings(Some(&AssociationKey::protocol("https")))
+                .unwrap(),
+            expected
+        );
+        assert_eq!(service.open_system_settings(None).unwrap(), expected);
     }
 
     #[test]
