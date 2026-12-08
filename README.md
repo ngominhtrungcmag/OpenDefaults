@@ -4,7 +4,7 @@ A free, open-source, cross-platform default application manager for Windows, mac
 
 > Manage what opens your files and links, in one place.
 
-**Status: Planning — pre-alpha.** This repository describes a proposed product; no working desktop application or CLI is available yet.
+**v0.1 Core Foundation.** The read-only CLI is available from source and smoke-tested on macOS. Native Windows and Linux smoke tests are pending. The desktop GUI is planned for v0.2.
 
 ## Product vision
 
@@ -25,16 +25,16 @@ OpenDefaults brings file associations, default applications and URL protocol han
 
 | Capability | Windows | macOS | Linux |
 |---|---|---|---|
-| Discover apps and query defaults | Planned | Planned | Planned |
-| Change defaults | User-guided system UI | NSWorkspace, with OS confirmation where required | XDG/GIO |
-| Bulk apply/restore | Guided, verify each change | Subject to OS confirmation and type support | Per MIME type, subject to desktop environment |
+| Discover apps and query defaults | Implemented, native smoke test pending | Implemented, native smoke test passed | Implemented, native smoke test pending |
+| Change defaults (planned) | User-guided system UI | NSWorkspace, with OS confirmation where required | XDG/GIO |
+| Bulk apply/restore (planned) | Guided, verify each change | Subject to OS confirmation and type support | Per MIME type, subject to desktop environment |
 | Portable profiles | Planned | Planned | Planned |
 
-Windows protected user choices must never be bypassed. Backups represent observed configuration, not a guarantee of automatic restore.
+Windows protected user choices must be respected. Backups will represent observed configuration, and automatic restore will depend on OS capabilities.
 
 ## Proposed stack
 
-Rust core and CLI (Clap), Tauri 2 desktop shell, React + TypeScript, Tailwind CSS, shadcn/ui, Lucide, Zustand, Serde, SQLite for history/backups, Tokio where appropriate, windows-rs, objc2/AppKit, XDG/GIO and GitHub Actions.
+v0.1 uses a shared Rust core, a Clap CLI, Serde and read-only adapters using windows-rs, objc2/AppKit and XDG MIME Apps parsing. The proposed stack includes a Tauri 2 desktop shell, React + TypeScript, Tailwind CSS, shadcn/ui, Lucide, Zustand, SQLite for history and backups, Tokio where appropriate, GIO and GitHub Actions.
 
 ## Documentation
 
@@ -54,15 +54,24 @@ Rust core and CLI (Clap), Tauri 2 desktop shell, React + TypeScript, Tailwind CS
 
 ## License
 
-MIT is the proposed license; the repository owner should confirm licensing before public distribution.
+MIT remains the proposed license pending repository owner confirmation before public distribution.
 
 ## Getting started
+
+Install stable Rust, then run the CLI from the repository root.
 
 ```bash
 git clone https://github.com/ngominhtrungcmag/OpenDefaults.git
 cd OpenDefaults
+cargo run -p opendefaults-cli -- --help
+cargo run -p opendefaults-cli -- doctor
+cargo run -p opendefaults-cli -- apps list
+cargo run -p opendefaults-cli -- associations list
+cargo run -p opendefaults-cli -- get .md --compatible
+cargo run -p opendefaults-cli -- get https --json
+cargo run -p opendefaults-cli -- set .md vscode --dry-run
 ```
 
-Start with the architecture, platform limitations and roadmap. Build commands will be documented once the application scaffold exists.
+Use `set --dry-run` to preview a plan for an installed app. In v0.1, `set` without `--dry-run` exits with code `4` (unsupported). Workspace build commands are in [Development and testing](docs/DEVELOPMENT.md).
 
 No telemetry, privileged background service, or automatic system modifications are planned by default.

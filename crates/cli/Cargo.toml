@@ -1,0 +1,22 @@
+[package]
+name = "opendefaults-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "opendefaults"
+path = "src/main.rs"
+
+[dependencies]
+opendefaults-core = { path = "../core" }
+opendefaults-platform-macos = { path = "../platform-macos" }
+opendefaults-platform-linux = { path = "../platform-linux" }
+opendefaults-platform-windows = { path = "../platform-windows" }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+opendefaults-core = { path = "../core", features = ["test-support"] }
+chrono.workspace = true

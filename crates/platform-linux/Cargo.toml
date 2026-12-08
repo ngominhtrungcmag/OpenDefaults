@@ -1,0 +1,9 @@
+[package]
+name = "opendefaults-platform-linux"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+opendefaults-core = { path = "../core" }
+chrono = { version = "0.4", features = ["serde"] }

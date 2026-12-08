@@ -1,0 +1,164 @@
+mod resolver;
+
+#[cfg(not(target_os = "windows"))]
+#[path = "stub.rs"]
+mod native;
+#[cfg(target_os = "windows")]
+#[path = "windows_impl.rs"]
+mod native;
+
+pub use resolver::{
+    ApplicationRegistration, ProgIdMetadata, ShellAssociationQuery, WindowsRegistrySnapshot,
+};
+
+use opendefaults_core::{
+    well_known_types, ApplicationRef, AssociationKey, Capability, CapabilityLevel, ChangeOutcome,
+    ChangePlan, ChangeResult, CoreError, ObservedAssociation, PlatformAdapter,
+    PlatformCapabilities, PlatformKind,
+};
+use resolver::{resolve_compatible_apps, resolve_default};
+
+const SETTINGS_NOTE: &str =
+    "Use ms-settings:defaultapps. Windows protects UserChoice through UCPD and requires user consent.";
+const READ_ONLY: &str = "OpenDefaults v0.1 is read-only.";
+
+#[derive(Default)]
+pub struct WindowsAdapter {
+    fixture: Option<(WindowsRegistrySnapshot, Box<dyn ShellAssociationQuery>)>,
+}
+
+impl WindowsAdapter {
+    /// Creates the live adapter. Discovery returns an unsupported error off Windows.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Supplies registry and shell data explicitly to exercise discovery on any platform.
+    pub fn from_snapshot(
+        snapshot: WindowsRegistrySnapshot,
+        shell: impl ShellAssociationQuery + 'static,
+    ) -> Self {
+        Self {
+            fixture: Some((snapshot, Box::new(shell))),
+        }
+    }
+}
+
+impl PlatformAdapter for WindowsAdapter {
+    fn platform(&self) -> PlatformKind {
+        PlatformKind::Windows
+    }
+
+    fn capabilities(&self) -> Result<PlatformCapabilities, CoreError> {
+        let os_version = if self.fixture.is_some() {
+            "fixture".into()
+        } else {
+            native::os_version()?
+        };
+        Ok(PlatformCapabilities {
+            platform: self.platform(),
+            os_version,
+            discovery: true,
+            file_associations: guided_capability(),
+            protocol_handlers: guided_capability(),
+            notes: vec![READ_ONLY.into()],
+        })
+    }
+
+    fn list_apps(&self) -> Result<Vec<ApplicationRef>, CoreError> {
+        match &self.fixture {
+            Some((snapshot, _)) => Ok(snapshot.list_apps()),
+            None => Ok(native::read_discovery(None)?.list_apps()),
+        }
+    }
+
+    fn list_associations(&self) -> Result<Vec<ObservedAssociation>, CoreError> {
+        well_known_types()
+            .iter()
+            .map(|entry| {
+                self.get_default(&AssociationKey {
+                    kind: entry.kind.clone(),
+                    value: entry.value.into(),
+                    role: None,
+                })
+            })
+            .collect()
+    }
+
+    fn get_default(&self, key: &AssociationKey) -> Result<ObservedAssociation, CoreError> {
+        resolver::query_key(key)?;
+        match &self.fixture {
+            Some((snapshot, shell)) => Ok(resolve_default(snapshot, shell.as_ref(), key)),
+            None => native::get_default(key),
+        }
+    }
+
+    fn compatible_apps(&self, key: &AssociationKey) -> Result<Vec<ApplicationRef>, CoreError> {
+        let query = resolver::query_key(key)?;
+        match &self.fixture {
+            Some((snapshot, _)) => Ok(resolve_compatible_apps(snapshot, key)),
+            None => Ok(resolve_compatible_apps(
+                &native::read_discovery(Some((&key.kind, &query)))?,
+                key,
+            )),
+        }
+    }
+
+    fn plan_change(
+        &self,
+        key: &AssociationKey,
+        app: &ApplicationRef,
+    ) -> Result<ChangePlan, CoreError> {
+        Ok(ChangePlan {
+            key: key.clone(),
+            desired_handler: app.clone(),
+            observed_before: Some(self.get_default(key)?),
+            native_affected_keys: vec![resolver::query_key(key)?],
+            capability: guided_capability(),
+            warnings: vec![READ_ONLY.into(), SETTINGS_NOTE.into()],
+        })
+    }
+
+    fn apply_change(&self, _plan: &ChangePlan) -> Result<ChangeResult, CoreError> {
+        self.open_system_settings(None)
+    }
+
+    fn verify(
+        &self,
+        key: &AssociationKey,
+        expected: &ApplicationRef,
+    ) -> Result<ChangeResult, CoreError> {
+        let observed = self.get_default(key)?;
+        let outcome = match &observed.handler {
+            Some(actual) if actual.native_id.eq_ignore_ascii_case(&expected.native_id) => {
+                ChangeOutcome::Verified
+            }
+            Some(_) => ChangeOutcome::Conflict,
+            None => ChangeOutcome::Unknown,
+        };
+        Ok(ChangeResult {
+            outcome,
+            observed_after: Some(observed),
+            error: None,
+        })
+    }
+
+    fn open_system_settings(
+        &self,
+        _key: Option<&AssociationKey>,
+    ) -> Result<ChangeResult, CoreError> {
+        Ok(ChangeResult {
+            outcome: ChangeOutcome::Unsupported,
+            observed_after: None,
+            error: Some(READ_ONLY.into()),
+        })
+    }
+}
+
+fn guided_capability() -> Capability {
+    Capability {
+        read: true,
+        write: CapabilityLevel::GuidedWrite,
+        notes: Some(SETTINGS_NOTE.into()),
+    }
+}
