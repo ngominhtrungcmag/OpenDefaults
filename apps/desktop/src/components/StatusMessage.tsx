@@ -26,7 +26,7 @@ export function StatusMessage({ status, title, detail, children }: {
   const description = detail || defaultDetail
   return <div className="status-message" data-tone={tone}>
     <div className="status-copy" role={tone === 'error' ? 'alert' : 'status'}>
-      <Icon size={18} className={status === 'loading' ? 'loading-icon' : undefined} aria-hidden="true" />
+      <Icon size={16} className={status === 'loading' ? 'loading-icon' : undefined} aria-hidden="true" />
       <div>
         <strong>{title ?? label}</strong>
         {description && <div className="muted">{description}</div>}

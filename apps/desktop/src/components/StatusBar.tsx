@@ -23,7 +23,7 @@ export function StatusBar() {
         Last refresh {new Date(lastRefreshed).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
       </time>}
       <Button variant="ghost" disabled={loading} onClick={() => void refresh()}>
-        <RefreshCw size={14} aria-hidden="true" />{loading ? 'Refreshing…' : 'Refresh'}
+        <RefreshCw size={14} className={loading ? 'loading-icon' : undefined} aria-hidden="true" />{loading ? 'Refreshing…' : 'Refresh'}
       </Button>
     </div>
   </footer>

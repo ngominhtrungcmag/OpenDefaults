@@ -41,18 +41,18 @@ export function PlanDialog({ request, app, onChooseAnother }: {
         : 'Review the current default, requested app, and affected types before confirming.'}
     </Dialog.Description>
     {plan && <>
-      <dl className="plan-handlers">
-        <div><dt>Current default</dt><dd>{plan.observed_before ? (plan.observed_before.handler?.name ?? 'No default observed') : 'Unknown'}</dd></div>
-        <ArrowRight size={18} aria-hidden="true" />
-        <div><dt>Requested default</dt><dd>{plan.desired_handler.name}</dd></div>
-      </dl>
-      <div className="plan-section">
+      <div className="plan-handlers">
+        <dl><dt>Current default</dt><dd>{plan.observed_before ? (plan.observed_before.handler?.name ?? 'No default observed') : 'Unknown'}</dd></dl>
+        <ArrowRight size={18} className="muted" aria-hidden="true" />
+        <dl><dt>Requested default</dt><dd>{plan.desired_handler.name}</dd></dl>
+      </div>
+      <div className="plan-section space-y-2">
         <span className="badge">{capabilityLabels[plan.capability.write]}</span>
         {plan.capability.notes && <p className="muted">{plan.capability.notes}</p>}
-        {!!plan.native_affected_keys.length && <>
-          <h3>{plan.native_affected_keys.length > 1 ? 'Shared type impact' : 'Affected native key'}</h3>
+        {!!plan.native_affected_keys.length && <section>
+          <h2>{plan.native_affected_keys.length > 1 ? 'Shared type impact' : 'Affected native key'}</h2>
           <ul className="affected-keys">{plan.native_affected_keys.map((key) => <li key={key}>{key}</li>)}</ul>
-        </>}
+        </section>}
         {!!plan.warnings.length && <ul className="plan-warnings">{plan.warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>}
       </div>
       {!canWrite(plan.capability.write) && <StatusMessage status="Unsupported" detail={plan.capability.notes} />}

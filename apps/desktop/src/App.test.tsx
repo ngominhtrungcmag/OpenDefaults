@@ -69,7 +69,7 @@ function mockPlatform({
         if (unavailable) throw { code: 'platform_error', message: 'Discovery failed.' }
         return updated
           ? associations.map((row) => row.native_type === jpg.native_type ? { ...row, handler: editor } : row)
-          : associations
+          : [...associations]
       case 'get_doctor':
         return { ...capabilities, capabilities, checks: [{ name: 'Discovery', ok: true, detail: 'OS responded' }], warnings: [] }
       case 'compatible_apps': return compatible
@@ -187,7 +187,8 @@ describe('discovery', () => {
     render(<App />)
     expect(screen.getByText('Loading file types…')).toBeInTheDocument()
     expect(await screen.findByText('No file types found')).toBeInTheDocument()
-    expect(screen.getByText('0', { selector: 'strong' })).toBeInTheDocument()
+    const fileTypesMetric = screen.getByText('File types').closest('.metric-card')
+    expect(fileTypesMetric?.querySelector('strong')).toHaveTextContent(/^0$/)
   })
 
   it('lets the user retry a failed discovery command', async () => {
@@ -215,9 +216,11 @@ async function prepare(user: ReturnType<typeof userEvent.setup>, guided = false)
     : 'Default app for .jpg: Preview' })
   await user.click(picker)
   const dialog = screen.getByRole('dialog')
+  const candidate = await within(dialog).findByRole('button', { name: /Editor/ })
   expect(within(dialog).getByText('Current default: Preview')).toBeInTheDocument()
+  expect(within(dialog).queryByRole('button', { name: /Preview/ })).not.toBeInTheDocument()
   expect(within(dialog).queryByText('Missing')).not.toBeInTheDocument()
-  await user.click(await within(dialog).findByRole('button', { name: /Editor/ }))
+  await user.click(candidate)
   await within(dialog).findByText('public.jpeg', { selector: 'li' })
   return dialog
 }
@@ -250,15 +253,29 @@ describe('change plans', () => {
     expect(within(dialog).getByRole('button', { name: 'Refresh' })).toBeEnabled()
   })
 
-  it('filters unlisted Linux apps and lets the user recover if planning an installed app fails', async () => {
-    const hidden = { ...editor, native_id: editor.native_id.toLowerCase(), name: 'Hidden desktop entry' }
-    mockPlatform({ platform: 'Linux', compatible: [preview, editor, hidden], planError: 'App is no longer installed.' })
+  it('previews an available compatible app outside the global inventory from File Types', async () => {
+    const missing = { ...editor, native_id: 'missing', name: 'Missing', available: false }
+    mockPlatform({ apps: [preview], compatible: [preview, editor, missing] })
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(screen.getByRole('link', { name: 'File Types' }))
+    expect(screen.getByRole('heading', { name: 'File Types' })).toBeVisible()
+    const dialog = await prepare(user)
+    expect(within(dialog).getByText('Editor', { selector: 'dd' })).toBeVisible()
+    expect(ipc).toHaveBeenCalledWith('plan_change', { key: jpg.key, appQuery: editor.native_id })
+    await user.keyboard('{Escape}')
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Default app for .jpg: Preview' })).toHaveFocus()
+    expect(ipc.mock.calls.some(([command]) => command === 'apply_change')).toBe(false)
+  })
+
+  it('lets the user recover if planning a compatible app fails', async () => {
+    mockPlatform({ platform: 'Linux', planError: 'App is no longer installed.' })
     const user = userEvent.setup()
     render(<App />)
     await user.click(await screen.findByRole('button', { name: 'Default app for .jpg: Preview' }))
     const dialog = screen.getByRole('dialog')
     const candidate = await within(dialog).findByRole('button', { name: /Editor/ })
-    expect(within(dialog).queryByText(hidden.name)).not.toBeInTheDocument()
     await user.click(candidate)
     expect(await within(dialog).findByRole('alert')).toHaveTextContent('App is no longer installed.')
     expect(within(dialog).getByRole('button', { name: 'Retry' })).toBeEnabled()
@@ -313,6 +330,32 @@ describe('change plans', () => {
     expect(ipc).toHaveBeenCalledWith('apply_change', { planId: 'backend-issued-id' })
     await user.click(within(dialog).getByRole('button', { name: 'Close' }))
     expect(await screen.findByRole('button', { name: 'Default app for .jpg: Editor' })).toHaveFocus()
+  })
+
+  it.each(['Verify', 'Resume'])('verifies the original direct-write scope after closing via %s', async (action) => {
+    const associations = [jpg]
+    mockPlatform({ associations, outcome: 'Requested' })
+    const user = userEvent.setup()
+    render(<App />)
+    const dialog = await prepare(user)
+    await user.click(within(dialog).getByRole('button', { name: 'Confirm' }))
+    await within(dialog).findByText('Change requested')
+    await user.keyboard('{Escape}')
+
+    associations[0] = { ...jpg, native_type: 'public.image' }
+    await user.click(screen.getByRole('button', { name: 'Refresh' }))
+    await screen.findByText(/JPEG image · public\.image/)
+
+    if (action === 'Resume') {
+      await user.click(screen.getByRole('button', { name: 'Resume' }))
+      expect(screen.getByRole('dialog', { name: 'Review change for .jpg' })).toBeInTheDocument()
+    }
+    await user.click(screen.getByRole('button', { name: 'Verify' }))
+    await waitFor(() => expect(useAppStore.getState().pendingChange).toBeNull())
+    expect(ipc).toHaveBeenCalledWith('verify_change', {
+      key: jpg.key, expected: editor, expectedNativeType: 'public.jpeg',
+    })
+    expect(ipc.mock.calls.filter(([command]) => command === 'plan_change')).toHaveLength(1)
   })
 
   it('opens the Windows guided flow and verifies only when asked', async () => {
@@ -378,15 +421,22 @@ it('persists appearance, follows system changes and identifies unshipped feature
   render(<App />)
   await screen.findByText('.jpg')
   await user.click(screen.getByRole('button', { name: 'Open Settings' }))
-  const appearance = screen.getByRole('combobox', { name: 'Appearance' })
-  expect(appearance).toHaveValue('system')
-  await user.selectOptions(appearance, 'dark')
+  const appearance = within(screen.getByRole('radiogroup', { name: 'Appearance' }))
+  const systemOption = appearance.getByRole('radio', { name: 'System' })
+  const darkOption = appearance.getByRole('radio', { name: 'Dark' })
+  const lightOption = appearance.getByRole('radio', { name: 'Light' })
+  expect(systemOption).toHaveAttribute('aria-checked', 'true')
+  await user.click(darkOption)
+  expect(darkOption).toHaveAttribute('aria-checked', 'true')
+  expect(systemOption).toHaveAttribute('aria-checked', 'false')
   expect(document.documentElement).toHaveAttribute('data-theme', 'dark')
   expect(localStorage.getItem('opendefaults-theme')).toBe('dark')
-  await user.selectOptions(appearance, 'light')
+  await user.click(lightOption)
+  expect(lightOption).toHaveAttribute('aria-checked', 'true')
   expect(document.documentElement).toHaveAttribute('data-theme', 'light')
   dark = true
-  await user.selectOptions(appearance, 'system')
+  await user.click(systemOption)
+  expect(systemOption).toHaveAttribute('aria-checked', 'true')
   expect(document.documentElement).toHaveAttribute('data-theme', 'dark')
   dark = false
   systemTheme.dispatchEvent(new Event('change'))

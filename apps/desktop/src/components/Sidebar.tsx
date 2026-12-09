@@ -12,8 +12,16 @@ const groups = [
   ] },
 ] as const
 
-export function Sidebar({ route, navigate }: { route: Route; navigate: (route: Route) => void }) {
-  return <nav className="sidebar" aria-label="Main navigation">
+export const navigationLabels = Object.fromEntries(
+  groups.flatMap(({ items }) => items.map(([id, name]) => [id, name] as const)),
+)
+
+export function Sidebar({ route, navigate, onNavigate }: {
+  route: Route
+  navigate: (route: Route) => void
+  onNavigate?: () => void
+}) {
+  return <nav className="sidebar scrollbar-clean" aria-label="Main navigation">
     {groups.map(({ label, items }) => <div className="nav-group" role="group" aria-label={label} key={label}>
       <p className="nav-label" aria-hidden="true">{label}</p>
       {items.map(([id, name, Icon]) => <a className="nav-item" href={`#${id}`} key={id}
@@ -22,8 +30,9 @@ export function Sidebar({ route, navigate }: { route: Route; navigate: (route: R
           if (event.metaKey || event.altKey || event.ctrlKey || event.shiftKey) return
           event.preventDefault()
           navigate(id)
+          onNavigate?.()
         }}>
-        <Icon size={18} aria-hidden="true" /><span className="nav-text">{name}</span>
+        <Icon size={16} aria-hidden="true" /><span>{name}</span>
       </a>)}
     </div>)}
   </nav>

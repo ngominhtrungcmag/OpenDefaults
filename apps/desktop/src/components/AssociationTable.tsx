@@ -37,21 +37,33 @@ export function AssociationTable({ kind, openPicker }: { kind: Extract<Associati
   if (!rows.length) return <StatusMessage status="empty" title={allRows.length ? `No matching ${label}` : `No ${label} found`}
     detail={allRows.length ? 'Try another search or filter.' : undefined} />
 
-  return <table className="data-table association-table" aria-label={protocol ? 'Protocol associations' : 'File associations'} aria-busy={loading}>
-    <thead><tr><th scope="col">{protocol ? 'Protocol' : 'File type'}</th><th scope="col">Default app</th></tr></thead>
-    <tbody>{rows.map((row) => {
-      const shared = row.native_type && (nativeCounts.get(row.native_type) ?? 0) > 1
-      const details = [...new Set([row.description, row.native_type].filter(Boolean))].join(' · ')
-      return <tr key={JSON.stringify(row.key)}>
-        <th scope="row">
-          <div className="association-name"><Icon size={18} aria-hidden="true" /><div>
-            <div className="row-name">{associationLabel(row.key)}</div>
-            {details && <div className="caption muted">{details}</div>}
-            {shared && <span className="caption shared-type inline-icon"><Link2 size={13} aria-hidden="true" />Shared type</span>}
-          </div></div>
-        </th>
-        <td><AppPicker row={row} capability={capability} platform={capabilities?.platform} open={openPicker} /></td>
-      </tr>
-    })}</tbody>
-  </table>
+  return <div className="table-card">
+    <table className="data-table association-table" aria-label={protocol ? 'Protocol associations' : 'File associations'} aria-busy={loading}>
+      <thead><tr>
+        <th scope="col">{protocol ? 'Protocol' : 'File type'}</th>
+        <th scope="col" className="w-28 max-sm:!hidden">Category</th>
+        <th scope="col">Default app</th>
+      </tr></thead>
+      <tbody>{rows.map((row) => {
+        const shared = row.native_type && (nativeCounts.get(row.native_type) ?? 0) > 1
+        const details = [...new Set([row.description, row.native_type].filter(Boolean))].join(' · ')
+        return <tr key={JSON.stringify(row.key)}>
+          <th scope="row">
+            <div className="association-name">
+              <span className="metric-icon" aria-hidden="true"><Icon size={16} /></span>
+              <div>
+                <div className="flex flex-wrap items-center gap-x-2">
+                  <span className="row-name">{associationLabel(row.key)}</span>
+                  {shared && <span className="caption shared-type inline-icon"><Link2 size={13} aria-hidden="true" />Shared type</span>}
+                </div>
+                {details && <div className="caption muted">{details}</div>}
+              </div>
+            </div>
+          </th>
+          <td className="caption muted max-sm:!hidden">{row.category ?? 'Other'}</td>
+          <td><AppPicker row={row} capability={capability} platform={capabilities?.platform} open={openPicker} /></td>
+        </tr>
+      })}</tbody>
+    </table>
+  </div>
 }

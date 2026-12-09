@@ -7,8 +7,10 @@ export function FileTypesScreen({ openPicker }: { openPicker: OpenPicker }) {
   return <>
     <h1 id="page-title">File Types</h1>
     <p className="page-description">Find and manage file associations</p>
-    <SearchField label="Search file types" />
-    <CategoryTabs />
+    <div className="table-toolbar">
+      <SearchField label="Search file types" />
+      <CategoryTabs />
+    </div>
     <AssociationTable kind="Extension" openPicker={openPicker} />
   </>
 }

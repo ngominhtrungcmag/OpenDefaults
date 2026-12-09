@@ -6,7 +6,7 @@ export function ProtocolsScreen({ openPicker }: { openPicker: OpenPicker }) {
   return <>
     <h1 id="page-title">Protocols</h1>
     <p className="page-description">Manage handlers for links and URL schemes</p>
-    <SearchField label="Search protocols" />
+    <div className="table-toolbar"><SearchField label="Search protocols" /></div>
     <AssociationTable kind="Protocol" openPicker={openPicker} />
   </>
 }
