@@ -1,14 +1,13 @@
-use crate::resolver::{is_progid, observe, query_key};
-use crate::{
-    ApplicationRegistration, ProgIdMetadata, ShellAssociationQuery, WindowsRegistrySnapshot,
-};
+use crate::resolver::{is_progid, is_shell_progid, observe, query_key, unconfirmed};
+use crate::{ApplicationRegistration, ProgIdMetadata, WindowsRegistrySnapshot};
 use opendefaults_core::{
     well_known_types, AssociationKey, AssociationKind, CoreError, ObservedAssociation,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use windows::core::{w, PCWSTR, PWSTR};
+use windows::core::{w, Error, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND, RPC_E_CHANGED_MODE,
+    ERROR_FILE_NOT_FOUND, ERROR_NO_ASSOCIATION, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND,
+    RPC_E_CHANGED_MODE,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
@@ -24,44 +23,66 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-struct WindowsShellQuery;
+pub(crate) fn get_default(key: &AssociationKey) -> Result<ObservedAssociation, CoreError> {
+    let input = wide(&query_key(key)?);
+    let kind = match key.kind {
+        AssociationKind::Protocol => AT_URLPROTOCOL,
+        _ => AT_FILEEXTENSION,
+    };
 
-impl ShellAssociationQuery for WindowsShellQuery {
-    fn query_current_default(&self, key: &AssociationKey) -> Result<Option<String>, CoreError> {
-        let input = wide(&query_key(key)?);
-        let kind = match key.kind {
-            AssociationKind::Protocol => AT_URLPROTOCOL,
-            _ => AT_FILEEXTENSION,
-        };
-
-        // COM is initialized per calling thread. An existing apartment stays owned by its caller.
-        let status = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        let _apartment = if status == RPC_E_CHANGED_MODE {
-            None
+    // COM is initialized per calling thread. An existing apartment stays owned by its caller.
+    let status = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let _apartment = if status == RPC_E_CHANGED_MODE {
+        None
+    } else {
+        status
+            .ok()
+            .map_err(|error| platform_error("CoInitializeEx", error))?;
+        Some(ComApartment)
+    };
+    // QueryCurrentDefault allocates the returned string with the COM task allocator.
+    let value = unsafe {
+        let registration: IApplicationAssociationRegistration = CoCreateInstance(
+            &ApplicationAssociationRegistration,
+            None,
+            CLSCTX_INPROC_SERVER,
+        )
+        .map_err(|error| platform_error("CoCreateInstance", error))?;
+        let value =
+            match registration.QueryCurrentDefault(PCWSTR(input.as_ptr()), kind, AL_EFFECTIVE) {
+                Ok(value) => value,
+                Err(error) => return observe_query_failure(key, error),
+            };
+        if value.0.is_null() {
+            // The API documents a returned identity and defines no successful absence sentinel.
+            String::new()
         } else {
-            status.ok().map_err(platform_error)?;
-            Some(ComApartment)
-        };
-        // QueryCurrentDefault allocates the returned string with the COM task allocator.
-        unsafe {
-            let registration: IApplicationAssociationRegistration = CoCreateInstance(
-                &ApplicationAssociationRegistration,
-                None,
-                CLSCTX_INPROC_SERVER,
-            )
-            .map_err(platform_error)?;
-            let value = registration
-                .QueryCurrentDefault(PCWSTR(input.as_ptr()), kind, AL_EFFECTIVE)
-                .map_err(platform_error)?;
-            if value.0.is_null() {
-                return Ok(None);
-            }
             let result = value.to_string();
             CoTaskMemFree(Some(value.0.cast()));
             result
-                .map(Some)
-                .map_err(|_| CoreError::PlatformError("invalid shell association string".into()))
+                .map_err(|_| CoreError::PlatformError("invalid shell association string".into()))?
         }
+    };
+    let mut snapshot = WindowsRegistrySnapshot::default();
+    let id = value.trim();
+    if is_shell_progid(key, id) {
+        if let Ok(Some(metadata)) = read_progid(id) {
+            snapshot.prog_ids.insert(id.to_ascii_lowercase(), metadata);
+        }
+    }
+    Ok(observe(&snapshot, key, Some(&value)))
+}
+
+fn observe_query_failure(
+    key: &AssociationKey,
+    error: Error,
+) -> Result<ObservedAssociation, CoreError> {
+    let code = error.code();
+    let error = platform_error("QueryCurrentDefault", error);
+    if code == ERROR_NO_ASSOCIATION.to_hresult() {
+        Ok(unconfirmed(key, &error.to_string()))
+    } else {
+        Err(error)
     }
 }
 
@@ -71,23 +92,6 @@ impl Drop for ComApartment {
     fn drop(&mut self) {
         unsafe { CoUninitialize() };
     }
-}
-
-pub(crate) fn get_default(key: &AssociationKey) -> Result<ObservedAssociation, CoreError> {
-    let value = WindowsShellQuery.query_current_default(key).ok().flatten();
-    let mut snapshot = WindowsRegistrySnapshot::default();
-    if let Some(raw) = value.as_deref().map(str::trim) {
-        if is_progid(raw) {
-            if let Ok(Some(metadata)) = read_progid(raw) {
-                snapshot.prog_ids.insert(raw.to_ascii_lowercase(), metadata);
-            }
-        } else if key.kind == AssociationKind::Protocol {
-            if let Ok(discovery) = read_discovery(Some((&key.kind, &query_key(key)?))) {
-                snapshot = discovery;
-            }
-        }
-    }
-    Ok(observe(&snapshot, key, value.as_deref()))
 }
 
 pub(crate) fn os_version() -> Result<String, CoreError> {
@@ -281,7 +285,9 @@ impl RegistryKey {
         match result {
             ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(None),
             _ => {
-                result.ok().map_err(platform_error)?;
+                result
+                    .ok()
+                    .map_err(|error| platform_error("RegOpenKeyExW", error))?;
                 Ok(Some(Self(key)))
             }
         }
@@ -349,7 +355,9 @@ impl RegistryKey {
             if result == ERROR_NO_MORE_ITEMS {
                 break;
             }
-            result.ok().map_err(platform_error)?;
+            result
+                .ok()
+                .map_err(|error| platform_error("RegEnumValueW", error))?;
             if let Ok(name) = String::from_utf16(&buffer[..len as usize]) {
                 if !name.is_empty() {
                     names.push(name);
@@ -373,10 +381,10 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn platform_error(error: windows::core::Error) -> CoreError {
+fn platform_error(operation: &str, error: windows::core::Error) -> CoreError {
     CoreError::PlatformError(format!(
-        "Windows association query failed ({})",
-        error.code()
+        "Windows {operation} failed (HRESULT 0x{:08X})",
+        error.code().0 as u32
     ))
 }
 
@@ -387,4 +395,59 @@ fn reads_windows_build_number_from_registry() {
     assert!(build
         .strip_prefix("Windows build ")
         .is_some_and(|number| number.parse::<u32>().is_ok()));
+}
+
+#[cfg(test)]
+#[test]
+fn no_association_hresult_is_inconclusive_and_preserves_the_diagnostic() {
+    use opendefaults_core::Confidence;
+    use windows::Win32::Foundation::E_ACCESSDENIED;
+
+    let key = AssociationKey::extension("txt");
+    let observed =
+        observe_query_failure(&key, Error::from_hresult(ERROR_NO_ASSOCIATION.to_hresult()))
+            .unwrap();
+    assert_eq!(observed.key, key);
+    assert_eq!(observed.confidence, Confidence::Unknown);
+    assert!(observed.handler.is_none());
+    assert!(observed.native_type.is_none());
+    assert!(observed
+        .source
+        .contains("Windows QueryCurrentDefault failed (HRESULT 0x80070483)"));
+    assert!(
+        matches!(observe_query_failure(&key, Error::from_hresult(E_ACCESSDENIED)),
+            Err(CoreError::PlatformError(detail)) if detail.contains("HRESULT 0x80070005"))
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn reads_shell_defaults_and_per_association_candidates() {
+    use crate::WindowsAdapter;
+    use opendefaults_core::{Confidence, PlatformAdapter};
+
+    let adapter = WindowsAdapter::new();
+    for key in [
+        AssociationKey::extension("txt"),
+        AssociationKey::protocol("https"),
+    ] {
+        let observed = adapter
+            .get_default(&key)
+            .unwrap_or_else(|error| panic!("unexpected error querying {key:?}: {error}"));
+        assert_eq!(observed.key, key);
+        assert!(observed.source.contains("QueryCurrentDefault"));
+        if let Some(id) = observed.native_type {
+            assert!(is_shell_progid(&key, &id));
+            assert_eq!(observed.confidence, Confidence::High);
+            assert_eq!(observed.handler.unwrap().native_id, id);
+        } else {
+            assert_eq!(observed.confidence, Confidence::Unknown);
+        }
+        let mut ids = BTreeSet::new();
+        for candidate in adapter.compatible_apps(&key).unwrap() {
+            assert!(candidate.available && is_progid(&candidate.native_id));
+            assert!(candidate.supported_types.contains(&key.value));
+            assert!(ids.insert(candidate.native_id.to_ascii_lowercase()));
+        }
+    }
 }

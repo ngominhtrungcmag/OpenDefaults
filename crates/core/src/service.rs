@@ -92,8 +92,49 @@ impl<A: PlatformAdapter> OpenDefaultsService<A> {
         app_query: &str,
     ) -> Result<ChangePlan, CoreError> {
         key.validate()?;
+        let app_query = app_query.trim();
+        if app_query.is_empty() || app_query.chars().any(char::is_control) {
+            return Err(CoreError::InvalidInput("invalid application query".into()));
+        }
+
+        let platform = self.adapter.platform();
+        match platform {
+            PlatformKind::Windows => {
+                let apps = self.adapter.compatible_apps(key)?;
+                return self
+                    .adapter
+                    .plan_change(key, resolve_app_query(app_query, &apps)?);
+            }
+            PlatformKind::MacOs | PlatformKind::Linux => {
+                // Inventory queries still work when per-key discovery is unavailable.
+                if let Ok(apps) = self.adapter.compatible_apps(key) {
+                    if let Some(app) = apps.iter().find(|app| {
+                        app.available
+                            && if platform == PlatformKind::Linux {
+                                app.native_id == app_query
+                            } else {
+                                app.native_id.eq_ignore_ascii_case(app_query)
+                            }
+                    }) {
+                        return self.adapter.plan_change(key, app);
+                    }
+                }
+            }
+            PlatformKind::Other(_) => {}
+        }
+
         let apps = self.adapter.list_apps()?;
-        let app = resolve_app_query(app_query, &apps)?;
+        let app = if platform == PlatformKind::Linux
+            && app_query
+                .rsplit_once('.')
+                .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("desktop"))
+        {
+            apps.iter()
+                .find(|app| app.available && app.native_id == app_query)
+                .ok_or_else(|| CoreError::NotFound(app_query.into()))?
+        } else {
+            resolve_app_query(app_query, &apps)?
+        };
         self.adapter.plan_change(key, app)
     }
 
@@ -246,6 +287,67 @@ mod tests {
         }
     }
 
+    struct CandidateAdapter {
+        platform: PlatformKind,
+        inventory: Vec<ApplicationRef>,
+        candidates: Vec<ApplicationRef>,
+    }
+
+    impl PlatformAdapter for CandidateAdapter {
+        fn platform(&self) -> PlatformKind {
+            self.platform.clone()
+        }
+
+        fn capabilities(&self) -> Result<PlatformCapabilities, CoreError> {
+            unreachable!()
+        }
+
+        fn list_apps(&self) -> Result<Vec<ApplicationRef>, CoreError> {
+            assert_ne!(self.platform, PlatformKind::Windows);
+            Ok(self.inventory.clone())
+        }
+
+        fn list_associations(&self) -> Result<Vec<ObservedAssociation>, CoreError> {
+            unreachable!()
+        }
+
+        fn get_default(&self, _key: &AssociationKey) -> Result<ObservedAssociation, CoreError> {
+            unreachable!()
+        }
+
+        fn compatible_apps(&self, key: &AssociationKey) -> Result<Vec<ApplicationRef>, CoreError> {
+            assert_eq!(*key, AssociationKey::extension("md"));
+            Ok(self.candidates.clone())
+        }
+
+        fn plan_change(
+            &self,
+            key: &AssociationKey,
+            app: &ApplicationRef,
+        ) -> Result<ChangePlan, CoreError> {
+            MockPlatformAdapter::new().plan_change(key, app)
+        }
+
+        fn apply_change(&self, _plan: &ChangePlan) -> Result<ChangeResult, CoreError> {
+            unreachable!()
+        }
+
+        fn verify(
+            &self,
+            _key: &AssociationKey,
+            _expected: &ApplicationRef,
+        ) -> Result<ChangeResult, CoreError> {
+            unreachable!()
+        }
+
+        fn open_system_settings(
+            &self,
+            _key: Option<&AssociationKey>,
+        ) -> Result<ChangeResult, CoreError> {
+            unreachable!()
+        }
+    }
+
     #[test]
     fn filters_lists_and_creates_read_only_plan() {
         let key = AssociationKey::extension("md");
@@ -309,6 +411,139 @@ mod tests {
             service.plan_change(&AssociationKey::extension("/path"), "editor"),
             Err(CoreError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn windows_plans_resolve_only_available_candidates_for_the_key() {
+        let key = AssociationKey::extension("md");
+        let mut editor = app("Editor.Markdown", "Markdown Editor");
+        editor.portable_alias = Some("vscode".into());
+        let mut unavailable = app("Editor.Missing", "Markdown Editor");
+        unavailable.portable_alias = Some("vscode".into());
+        unavailable.available = false;
+        let service = OpenDefaultsService::new(CandidateAdapter {
+            platform: PlatformKind::Windows,
+            inventory: vec![app("Editor.Other", "Other Editor")],
+            candidates: vec![
+                editor.clone(),
+                unavailable,
+                app("Viewer.Markdown", "Viewer"),
+            ],
+        });
+
+        for query in [" EDITOR.MARKDOWN ", "VSCODE"] {
+            assert_eq!(
+                service.plan_change(&key, query).unwrap().desired_handler,
+                editor
+            );
+            assert_eq!(
+                service
+                    .apply_change_dry_run_only(&key, query)
+                    .unwrap()
+                    .desired_handler,
+                editor
+            );
+        }
+        assert!(matches!(
+            service.plan_change(&key, "markdown"),
+            Err(CoreError::Ambiguous(_))
+        ));
+        for query in ["Editor.Other", "Editor.Missing"] {
+            assert!(matches!(
+                service.plan_change(&key, query),
+                Err(CoreError::NotFound(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn native_candidate_ids_outside_inventory_follow_platform_case_rules() {
+        let key = AssociationKey::extension("md");
+        let mut inventory_app = app("viewer", "Markdown Viewer");
+        inventory_app.portable_alias = Some("markdown-viewer".into());
+
+        for (platform, native_id, wrong_case_id) in [
+            (
+                PlatformKind::MacOs,
+                "org.Example.Editor",
+                "org.example.editor",
+            ),
+            (PlatformKind::Linux, "Editor.desktop", "editor.desktop"),
+        ] {
+            let editor = app(native_id, "Markdown Editor");
+            let mut unavailable = app("unavailable", "Missing Editor");
+            unavailable.available = false;
+            let case_insensitive = platform == PlatformKind::MacOs;
+            let service = OpenDefaultsService::new(CandidateAdapter {
+                platform,
+                inventory: vec![inventory_app.clone()],
+                candidates: vec![editor.clone(), unavailable],
+            });
+
+            assert_eq!(
+                service
+                    .plan_change(&key, native_id)
+                    .unwrap()
+                    .desired_handler,
+                editor
+            );
+            let wrong_case = service.plan_change(&key, wrong_case_id);
+            if case_insensitive {
+                assert_eq!(wrong_case.unwrap().desired_handler, editor);
+            } else {
+                assert!(matches!(wrong_case, Err(CoreError::NotFound(_))));
+            }
+            assert_eq!(
+                service
+                    .plan_change(&key, "markdown-viewer")
+                    .unwrap()
+                    .desired_handler,
+                inventory_app
+            );
+            for query in ["Markdown Editor", "unavailable"] {
+                assert!(matches!(
+                    service.plan_change(&key, query),
+                    Err(CoreError::NotFound(_))
+                ));
+            }
+            assert!(matches!(
+                service.plan_change(&key, "bad\0id"),
+                Err(CoreError::InvalidInput(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn linux_explicit_desktop_ids_require_an_exact_inventory_match() {
+        let key = AssociationKey::extension("md");
+        let mut editor = app("Editor.desktop", "Markdown Editor");
+        editor.portable_alias = Some("legacy.desktop".into());
+        let service = OpenDefaultsService::new(CandidateAdapter {
+            platform: PlatformKind::Linux,
+            inventory: vec![editor.clone()],
+            candidates: vec![],
+        });
+
+        for query in [
+            "editor.desktop",
+            "Editor.DESKTOP",
+            "legacy.desktop",
+            "ditor.desktop",
+        ] {
+            assert!(
+                matches!(
+                    service.plan_change(&key, query),
+                    Err(CoreError::NotFound(_))
+                ),
+                "{query}"
+            );
+        }
+        for query in [" Editor.desktop ", "markdown editor"] {
+            assert_eq!(
+                service.plan_change(&key, query).unwrap().desired_handler,
+                editor
+            );
+        }
     }
 
     #[test]

@@ -17,7 +17,6 @@ interface AppState {
   route: Route
   capabilities: PlatformCapabilities | null
   apps: ApplicationRef[]
-  appsLoaded: boolean
   associations: ObservedAssociation[]
   doctor: DoctorReport | null
   lastRefreshed: string | null
@@ -81,7 +80,7 @@ export const useAppStore = create<AppState>((set, get) => {
   }
 
   return {
-    route: 'overview', capabilities: null, apps: [], appsLoaded: false, associations: [], doctor: null,
+    route: 'overview', capabilities: null, apps: [], associations: [], doctor: null,
     lastRefreshed: null, loading: true, error: {}, searchQuery: '', categoryFilter: 'All',
     ...changeState, pendingChange: null,
     navigate: (route) => {
@@ -101,10 +100,8 @@ export const useAppStore = create<AppState>((set, get) => {
         const update: Partial<AppState> = { loading: false, error }
         if (capabilities.status === 'fulfilled') update.capabilities = capabilities.value
         else error.capabilities = commandError(capabilities.reason)
-        if (apps.status === 'fulfilled') {
-          update.apps = apps.value
-          update.appsLoaded = true
-        } else error.apps = commandError(apps.reason)
+        if (apps.status === 'fulfilled') update.apps = apps.value
+        else error.apps = commandError(apps.reason)
         if (associations.status === 'fulfilled') update.associations = associations.value
         else error.associations = commandError(associations.reason)
         if (doctor.status === 'fulfilled') update.doctor = doctor.value
@@ -135,7 +132,10 @@ export const useAppStore = create<AppState>((set, get) => {
     verify: async () => {
       const { preparedPlan, pendingChange } = get()
       const plan = (preparedPlan ?? pendingChange?.preparedPlan)?.plan
-      if (plan) await runChange(() => tauri.verifyChange(plan.key, plan.desired_handler), 'verifying')
+      if (!plan) return
+      const expectedNativeType = plan.capability.write === 'DirectWrite'
+        ? plan.observed_before?.native_type ?? undefined : undefined
+      await runChange(() => tauri.verifyChange(plan.key, plan.desired_handler, expectedNativeType), 'verifying')
     },
     openSettings: (key) => runChange(() => tauri.openSystemSettings(key), 'applying'),
     clearChange,

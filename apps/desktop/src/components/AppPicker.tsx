@@ -49,7 +49,7 @@ export function AppPickerDialog({ request, initialApp }: { request: PickerReques
   const heading = useRef<HTMLHeadingElement>(null)
   const returning = useRef(false)
   const {
-    apps, appsLoaded, associations, loading, error, applying, changeError, changeResult,
+    associations, loading, error, applying, changeError, changeResult,
     preparePlan, clearChange, openSettings, refresh,
   } = useAppStore()
 
@@ -77,12 +77,7 @@ export function AppPickerDialog({ request, initialApp }: { request: PickerReques
 
   const currentRow = associations.find((current) => sameAssociationKey(current.key, row.key)) ?? row
   const currentId = currentRow.handler ? normalizedAppId(currentRow.handler.native_id, platform) : undefined
-  const installedIds = appsLoaded && !error.apps
-    ? new Set(apps.filter((app) => app.available).map((app) => normalizedAppId(app.native_id, platform))) : null
-  const alternatives = candidates.apps?.filter((app) => {
-    const id = normalizedAppId(app.native_id, platform)
-    return id !== currentId && (!installedIds || installedIds.has(id))
-  })
+  const alternatives = candidates.apps?.filter((app) => normalizedAppId(app.native_id, platform) !== currentId)
   const settings = platform === 'Windows' ? 'Windows Settings' : 'System Settings'
   const showSettings = guided && (alternatives?.length === 0 || candidates.error || applying || changeError || changeResult)
   const outcome = changeResult?.outcome

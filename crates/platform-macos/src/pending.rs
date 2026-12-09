@@ -12,8 +12,8 @@ use opendefaults_core::CoreError;
 
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub(crate) struct PendingMarker {
-    pub(crate) request_id: String,
-    pub(crate) target_key: String,
+    request_id: String,
+    target_key: String,
     pub(crate) expected_native_id: String,
     requested_at: DateTime<Utc>,
     pid: u32,
@@ -53,6 +53,22 @@ fn pending_error(action: &str, error: impl std::fmt::Display) -> CoreError {
     CoreError::PlatformError(format!("could not {action} pending marker: {error}"))
 }
 
+pub(crate) fn read_marker(path: &Path) -> Result<Option<PendingMarker>, CoreError> {
+    // Atomic replacement lets verification read a complete marker without taking a write lock.
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(pending_error("open", error)),
+    };
+    serde_json::from_reader(std::io::BufReader::new(file))
+        .map(Some)
+        .map_err(|error| pending_error("decode", error))
+}
+
 impl MarkerLock {
     pub(crate) fn acquire(path: &Path) -> Result<Self, CoreError> {
         if let Some(parent) = path.parent() {
@@ -87,18 +103,7 @@ impl MarkerLock {
     }
 
     pub(crate) fn read(&self) -> Result<Option<PendingMarker>, CoreError> {
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&self.path)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(pending_error("open", error)),
-        };
-        serde_json::from_reader(std::io::BufReader::new(file))
-            .map(Some)
-            .map_err(|error| pending_error("decode", error))
+        read_marker(&self.path)
     }
 
     fn write(&self, marker: &PendingMarker) -> Result<(), CoreError> {
@@ -121,7 +126,7 @@ impl MarkerLock {
         installed.map_err(|error| pending_error("install", error))
     }
 
-    pub(crate) fn remove_if_matches(&self, request_id: &str) -> Result<(), CoreError> {
+    fn remove_if_matches(&self, request_id: &str) -> Result<(), CoreError> {
         if self
             .read()?
             .is_some_and(|marker| marker.request_id == request_id)
@@ -174,7 +179,10 @@ pub(crate) struct PendingGuard {
 
 impl PendingGuard {
     pub(crate) fn finish(self) -> Result<(), CoreError> {
-        MarkerLock::acquire(&self.path)?.remove_if_matches(&self.id)
+        let lock = MarkerLock::acquire(&self.path)?;
+        let result = lock.remove_if_matches(&self.id);
+        drop(self);
+        result
     }
 }
 

@@ -16,7 +16,7 @@ use opendefaults_core::{
     ChangePlan, ChangeResult, CoreError, ObservedAssociation, PlatformAdapter,
     PlatformCapabilities, PlatformKind,
 };
-use resolver::{resolve_compatible_apps, resolve_default};
+use resolver::{observe, query_key, resolve_compatible_apps, unconfirmed};
 
 const SETTINGS_NOTE: &str =
     "OpenDefaults opens ms-settings:defaultapps for guided changes and never modifies protected UserChoice entries or bypasses UCPD.";
@@ -75,25 +75,32 @@ impl PlatformAdapter for WindowsAdapter {
         well_known_types()
             .iter()
             .map(|entry| {
-                self.get_default(&AssociationKey {
+                let key = AssociationKey {
                     kind: entry.kind.clone(),
                     value: entry.value.into(),
                     role: None,
-                })
+                };
+                match self.get_default(&key) {
+                    Err(CoreError::PlatformError(detail)) => Ok(unconfirmed(&key, &detail)),
+                    result => result,
+                }
             })
             .collect()
     }
 
     fn get_default(&self, key: &AssociationKey) -> Result<ObservedAssociation, CoreError> {
-        resolver::query_key(key)?;
+        query_key(key)?;
         match &self.fixture {
-            Some((snapshot, shell)) => Ok(resolve_default(snapshot, shell.as_ref(), key)),
+            Some((snapshot, shell)) => {
+                let value = shell.query_current_default(key)?;
+                Ok(observe(snapshot, key, value.as_deref()))
+            }
             None => native::get_default(key),
         }
     }
 
     fn compatible_apps(&self, key: &AssociationKey) -> Result<Vec<ApplicationRef>, CoreError> {
-        let query = resolver::query_key(key)?;
+        let query = query_key(key)?;
         match &self.fixture {
             Some((snapshot, _)) => Ok(resolve_compatible_apps(snapshot, key)),
             None => Ok(resolve_compatible_apps(
@@ -112,7 +119,7 @@ impl PlatformAdapter for WindowsAdapter {
             key: key.clone(),
             desired_handler: app.clone(),
             observed_before: Some(self.get_default(key)?),
-            native_affected_keys: vec![resolver::query_key(key)?],
+            native_affected_keys: vec![query_key(key)?],
             capability: guided_capability(),
             warnings: vec!["Confirming opens Windows Settings (ms-settings:defaultapps). Select the default app there, then return to OpenDefaults and click Verify.".into()],
         })
@@ -127,18 +134,21 @@ impl PlatformAdapter for WindowsAdapter {
         key: &AssociationKey,
         expected: &ApplicationRef,
     ) -> Result<ChangeResult, CoreError> {
-        let observed = self.get_default(key)?;
-        let outcome = match &observed.handler {
-            Some(actual) if actual.native_id.eq_ignore_ascii_case(&expected.native_id) => {
-                ChangeOutcome::Verified
+        let observed = match self.get_default(key) {
+            Err(CoreError::PlatformError(detail)) => unconfirmed(key, &detail),
+            result => result?,
+        };
+        let (outcome, error) = match observed.native_type.as_deref() {
+            Some(actual) if actual.eq_ignore_ascii_case(&expected.native_id) => {
+                (ChangeOutcome::Verified, None)
             }
-            Some(_) => ChangeOutcome::Conflict,
-            None => ChangeOutcome::Unknown,
+            Some(_) => (ChangeOutcome::Conflict, None),
+            None => (ChangeOutcome::Unknown, Some(observed.source.clone())),
         };
         Ok(ChangeResult {
             outcome,
             observed_after: Some(observed),
-            error: None,
+            error,
         })
     }
 
@@ -146,10 +156,19 @@ impl PlatformAdapter for WindowsAdapter {
         &self,
         key: Option<&AssociationKey>,
     ) -> Result<ChangeResult, CoreError> {
-        if let Some(key) = key {
-            resolver::query_key(key)?;
-        }
-        let observed_after = key.and_then(|key| self.get_default(key).ok());
+        let observed_after = if let Some(key) = key {
+            match self.get_default(key) {
+                Ok(observed) => Some(observed),
+                Err(CoreError::PlatformError(detail)) => Some(unconfirmed(key, &detail)),
+                Err(CoreError::Unsupported(_)) => {
+                    query_key(key)?;
+                    None
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
         let (outcome, message) = if self.fixture.is_some() {
             (
                 ChangeOutcome::PendingUser,

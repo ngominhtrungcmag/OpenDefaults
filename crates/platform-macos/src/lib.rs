@@ -14,6 +14,8 @@ use opendefaults_core::{AssociationKey, AssociationKind, CoreError};
 pub struct MacOsAdapter {
     #[cfg(target_os = "macos")]
     pending_dir: Option<std::path::PathBuf>,
+    #[cfg(all(target_os = "macos", test))]
+    observed_handler: Option<Box<dyn Fn() -> opendefaults_core::ApplicationRef + Send + Sync>>,
 }
 
 impl MacOsAdapter {
@@ -25,6 +27,7 @@ impl MacOsAdapter {
     fn with_pending_dir(dir: std::path::PathBuf) -> Self {
         Self {
             pending_dir: Some(dir),
+            ..Self::default()
         }
     }
 }

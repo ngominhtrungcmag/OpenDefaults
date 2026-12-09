@@ -11,7 +11,8 @@ export const tauri = {
   compatibleApps: (key: AssociationKey) => call<ApplicationRef[]>('compatible_apps', { key }),
   planChange: (key: AssociationKey, appQuery: string) => call<PreparedPlan>('plan_change', { key, appQuery }),
   applyChange: (planId: string) => call<ChangeResult>('apply_change', { planId }),
-  verifyChange: (key: AssociationKey, expected: ApplicationRef) => call<ChangeResult>('verify_change', { key, expected }),
+  verifyChange: (key: AssociationKey, expected: ApplicationRef, expectedNativeType?: string) =>
+    call<ChangeResult>('verify_change', { key, expected, expectedNativeType }),
   openSystemSettings: (key?: AssociationKey) => call<ChangeResult>('open_system_settings', { key: key ?? null }),
   getDoctor: () => call<DoctorReport>('get_doctor'),
 }

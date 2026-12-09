@@ -1,51 +1,36 @@
 # Implementation status
 
-## v0.1 Core Foundation
+## v0.3 OS adapters
 
-The five-crate Rust workspace and read-only CLI are implemented.
+The v0.3 source milestone hardens the existing desktop and CLI change flows. The desktop uses Tauri 2 and React with native data for app discovery, searchable file types and protocols, and single-association previews. Both entry points use the shared Rust core. Available native candidates can reach preview even when the global inventory misses them. Windows app resolution is scoped to the selected association. Desktop Verify on macOS and Linux checks the native type in the returned observation against the preview.
 
-The workspace declares Rust edition 2021 and `rust-version = "1.80"`. The results below are from `rustc 1.99.0` on macOS 27.3 ARM64.
-
-| Crate | Implemented |
+| Platform | Adapter behavior |
 |---|---|
-| `crates/core` (`opendefaults-core`) | Domain contracts `AssociationKey`, `ApplicationRef`, `ObservedAssociation`, `Capability`, `PlatformCapabilities`, `ChangePlan`, `ChangeResult`, `ChangeOutcome`, `DoctorReport` and `CoreError`. Includes `PlatformAdapter`, `OpenDefaultsService`, a curated catalog of well-known types and portable aliases, and `redact_home_path`. `MockPlatformAdapter` is gated by `#[cfg(any(test, feature = "test-support"))]`. |
-| `crates/platform-macos` (`opendefaults-platform-macos`) | Read-only discovery and association queries using `objc2`, `objc2-foundation`, `objc2-app-kit` (`NSWorkspace`), `objc2-uniform-type-identifiers` (`UTType`) and `plist` (`Info.plist` parsing). A compile stub covers other targets. |
-| `crates/platform-linux` (`opendefaults-platform-linux`) | Pure-Rust XDG MIME Apps Spec parsing, with `mimeapps.list` precedence across `XDG_CONFIG_HOME`, `XDG_CONFIG_DIRS`, `XDG_DATA_HOME`, `XDG_DATA_DIRS` and `XDG_CURRENT_DESKTOP`, plus `.desktop` parsing and `globs2` lookup. The live `LinuxAdapter` is gated by `#[cfg(target_os = "linux")]`, with a stub for other targets. |
-| `crates/platform-windows` (`opendefaults-platform-windows`) | Pure-Rust association resolution uses shell-confirmed defaults from `IApplicationAssociationRegistration::QueryCurrentDefault` and treats unconfirmed Registry ProgIDs as insufficient to establish an effective default. Compatible apps are discovered through `OpenWithProgids` and `RegisteredApplications`. The capability model describes a future guided flow via `ms-settings:defaultapps`. The live `WindowsAdapter` uses the `windows` crate under `#[cfg(target_os = "windows")]`, with a stub for other targets. |
-| `crates/cli` (`opendefaults-cli`) | The Clap-based `opendefaults` binary shares `opendefaults-core` and supports `apps list`, `associations list`, `get <key> [--compatible]`, `set <key> <app> [--dry-run]`, `doctor` and `--json`. Exit codes are `0` success, `1` failed, `2` invalid input, `3` partial/pending and `4` unsupported. |
+| macOS | NSWorkspace and UTType discovery, confirmed changes for supported types and schemes, scope revalidation and active request tracking. |
+| Linux | XDG discovery and per-user MIME changes with scope and destination revalidation, preserved ordered fallbacks, and explicit-default read-back. |
+| Windows | Effective defaults from Shell/COM, read-only Registry discovery, guided Default Apps changes, and fresh verification with HRESULT diagnostics when a query fails. |
 
-`set --dry-run` previews a plan using observed data. `set` without `--dry-run` exits with code `4`. `apply_change` and `open_system_settings` return `Unsupported`. Windows `UserChoice` stays untouched and UCPD stays in effect.
+See [Platform limitations](PLATFORM-LIMITATIONS.md) for supported input, result semantics and platform boundaries. The existing desktop JavaScript package, Tauri config and desktop Rust crate are version `0.2.0`. The shared Rust workspace package version is `0.1.0`. v0.3 describes the implementation milestone and is awaiting release acceptance.
 
 ## Verification
 
-The workspace checks below ran after final integration.
-
-| Command | Result |
+| Integrated check | Result |
 |---|---|
-| `cargo fmt --check` | Passed |
-| `cargo clippy --workspace --all-targets -- -D warnings` | Passed |
-| `cargo test --workspace` | 35 passed, 0 failed. Core 10, macOS 4 (including a native read-only smoke test), Linux 5 fixture tests, Windows 8 fixture tests and CLI 8 integration tests. |
+| Rust formatting, workspace Clippy with warnings denied, and workspace build | Passed |
+| Rust workspace tests | 89 passed. CLI 14, core 20, desktop 6, Linux 21, macOS 14, Windows 14. Linux and Windows entries ran as fixture or off-platform tests. The Linux root-only test branch remains unexercised. |
+| Linux musl and Windows MSVC cross-target Clippy, including the CLI | Passed on the integrated checkout. |
+| Frontend lint, typecheck and build | Passed |
+| Frontend Vitest | 29 passed |
+| Chrome with fixture IPC | Keyboard preview, cancellation, retry and focus checked at 1200×940 light, 1024×768 dark, and 760×600 light. Native WebView visual acceptance is pending. |
 
-The following CLI smoke tests ran against real macOS data using `cargo run -p opendefaults-cli --`.
+Workspace, frontend and exact cross-target commands are in [Development and testing](DEVELOPMENT.md).
 
-| Arguments | Result |
-|---|---|
-| `doctor` | Reported `MacOs Version 27.3 (Build 26C60)` and discovered 124 application bundles. |
-| `apps list`, `associations list`, `get .md --compatible`, `get https --json`, `set .md vscode --dry-run` | All succeeded. |
-
-The Windows and Linux fixture tests passed, and cross-target Clippy checks ran during development. Native Windows COM and Registry queries and native Linux desktop-session behavior still require smoke tests on their respective hosts or CI runners to meet the [v0.1 roadmap exit criteria](ROADMAP.md).
+| Host | Native read and preview evidence | Interactive acceptance |
+|---|---|---|
+| macOS ARM64, 27.3 build 26C60, Rust 1.99.0 | Native read-only test and CLI smoke passed. The CLI reported 124 apps and 28 associations and queried `.txt`, `text/plain`, and `https`. A `.txt` preview left its default unchanged. The `file:` scheme preview reported unsupported. | NSWorkspace consent, cancellation, change verification and restore pending. Intel and oldest supported macOS version pending. |
+| Linux | Native XDG smoke and independent GIO comparison pending. | Logged-in desktop change, cancellation, verification and restore pending. |
+| Windows | Native Shell/COM and Registry discovery smoke pending. | Default Apps selection, cancellation, verification and restore pending. |
 
 ## Remaining work
 
-| Area | Status |
-|---|---|
-| Product, architecture, UI and roadmap | Documented proposal |
-| UI Design Kit | v1.0 includes editable SVG mockups, design tokens and an offline HTML demo. Browser QA is pending. |
-| Desktop GUI and write/guided flows (v0.2) | Planned. The desktop app will use Tauri 2, React, TypeScript, Tailwind CSS and shadcn/ui in `apps/desktop`. |
-| Profiles and backups (v0.4) | Planned |
-| History, Default Guard and tray (v0.5) | Planned |
-| CI and installers (v1.0) | Planned |
-| Optional MCP (v1.1) | Planned |
-| License | MIT proposed, owner confirmation pending |
-
-The next milestone is v0.2, with the desktop GUI, search, app selection and OS-supported change flows.
+The [v0.3 roadmap exit criteria](ROADMAP.md) remain pending on the native and interactive rows above. Profiles, backup and restore workflows, history, Default Guard, tray, installer and deployment work, and optional MCP remain planned. MIT remains proposed pending owner confirmation.

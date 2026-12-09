@@ -1,11 +1,12 @@
 use chrono::Utc;
 use opendefaults_core::{
     infer_portable_alias, well_known_types, ApplicationRef, AssociationKey, AssociationKind,
-    Confidence, CoreError, ObservedAssociation,
+    AssociationRole, Confidence, CoreError, ObservedAssociation,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The shell supplies the effective default, including legacy command lines for protocols.
+/// The Shell supplies the effective default, including legacy protocol command lines.
+/// `Ok(None)` means the Shell affirmatively reported no default.
 pub trait ShellAssociationQuery: Send + Sync {
     fn query_current_default(&self, key: &AssociationKey) -> Result<Option<String>, CoreError>;
 }
@@ -35,12 +36,21 @@ pub struct WindowsRegistrySnapshot {
 }
 
 pub(crate) fn query_key(key: &AssociationKey) -> Result<String, CoreError> {
+    if matches!(
+        key.role,
+        Some(AssociationRole::Viewer | AssociationRole::Editor | AssociationRole::Shell)
+    ) {
+        return Err(CoreError::Unsupported(
+            "Windows Default Apps supports only the default open action without a specific role"
+                .into(),
+        ));
+    }
     let input = match key.kind {
         AssociationKind::Extension => format!(".{}", key.value),
         AssociationKind::Protocol => format!("{}:", key.value),
         AssociationKind::ContentType => {
             return Err(CoreError::Unsupported(
-                "Windows discovery supports file extensions and URL schemes".into(),
+                "Windows Default Apps supports file extensions and URL schemes".into(),
             ));
         }
     };
@@ -56,56 +66,85 @@ pub(crate) fn query_key(key: &AssociationKey) -> Result<String, CoreError> {
     })
 }
 
-pub(crate) fn resolve_default(
-    snapshot: &WindowsRegistrySnapshot,
-    shell: &dyn ShellAssociationQuery,
-    key: &AssociationKey,
-) -> ObservedAssociation {
-    let value = query_key(key)
-        .ok()
-        .and_then(|_| shell.query_current_default(key).ok().flatten());
-    observe(snapshot, key, value.as_deref())
-}
-
 pub(crate) fn observe(
     snapshot: &WindowsRegistrySnapshot,
     key: &AssociationKey,
     value: Option<&str>,
 ) -> ObservedAssociation {
+    let mut observed = observation(key);
+    match value.map(str::trim) {
+        None => {
+            observed.confidence = Confidence::High;
+            observed
+                .source
+                .push_str(": Shell reported no effective default");
+        }
+        // Protocol values and qualified application names can also be relative commands.
+        Some(value)
+            if is_shell_progid(key, value)
+                && ((key.kind != AssociationKind::Protocol && !value.contains('\\'))
+                    || snapshot.prog_ids.contains_key(&value.to_ascii_lowercase())) =>
+        {
+            observed.native_type = Some(value.into());
+            observed.handler = Some(snapshot.app_for_progid(value));
+            observed.confidence = Confidence::High;
+        }
+        Some(value) => {
+            observed
+                .source
+                .push_str(": Shell did not supply a reliable ProgID");
+            if key.kind == AssociationKind::Protocol {
+                observed.handler = executable_from_command(value).map(|path| {
+                    let stem = executable_stem(path).unwrap_or(path);
+                    application(path, executable_name(stem), Some(path))
+                });
+            }
+        }
+    }
+    observed
+}
+
+pub(crate) fn unconfirmed(key: &AssociationKey, detail: &str) -> ObservedAssociation {
+    let mut observed = observation(key);
+    observed.source.push_str(": ");
+    observed.source.push_str(detail);
+    observed
+}
+
+fn observation(key: &AssociationKey) -> ObservedAssociation {
     let catalog = well_known_types()
         .iter()
         .find(|entry| entry.kind == key.kind && entry.value.eq_ignore_ascii_case(&key.value));
-    let mut native_type = None;
-    let handler = value.map(str::trim).and_then(|value| {
-        let progid = is_progid(value);
-        if key.kind == AssociationKind::Protocol
-            && (!progid
-                || (!value.contains('\\')
-                    && executable_stem(value).is_some()
-                    && !snapshot.prog_ids.contains_key(&value.to_ascii_lowercase())))
-        {
-            return executable_from_command(value).map(|path| snapshot.app_for_executable(path));
-        }
-        if !progid {
-            return None;
-        }
-        native_type = Some(value.to_owned());
-        Some(snapshot.app_for_progid(value))
-    });
     ObservedAssociation {
         key: key.clone(),
         category: catalog.map(|entry| entry.category.into()),
         description: catalog.map(|entry| entry.description.into()),
-        native_type,
-        confidence: if handler.is_some() {
-            Confidence::High
-        } else {
-            Confidence::Unknown
-        },
-        handler,
+        native_type: None,
+        confidence: Confidence::Unknown,
+        handler: None,
         source: "IApplicationAssociationRegistration::QueryCurrentDefault".into(),
         observed_at: Utc::now(),
     }
+}
+
+pub(crate) fn is_shell_progid(key: &AssociationKey, value: &str) -> bool {
+    if !is_progid(value) {
+        return false;
+    }
+    if let Some((_, file)) = value.split_once('\\') {
+        return file.trim() == file
+            && !file.contains(['*', '?', '<', '>', '|'])
+            && executable_from_command(file) == Some(file);
+    }
+    key.kind != AssociationKind::Protocol
+        || !value.rsplit_once('.').is_some_and(|(_, extension)| {
+            [
+                "exe", "com", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msc",
+                "hta", "scr", "pif",
+            ]
+            .iter()
+            .any(|suffix| extension.eq_ignore_ascii_case(suffix))
+        })
 }
 
 pub(crate) fn is_progid(value: &str) -> bool {
@@ -263,23 +302,6 @@ impl WindowsRegistrySnapshot {
         app.supported_types = supported_types.into_iter().map(str::to_owned).collect();
         app
     }
-
-    fn app_for_executable(&self, path: &str) -> ApplicationRef {
-        let mut matches = self.prog_ids.iter().filter(|(_, metadata)| {
-            metadata
-                .open_command
-                .as_deref()
-                .and_then(executable_from_command)
-                .is_some_and(|registered| registered.eq_ignore_ascii_case(path))
-        });
-        if let Some((id, _)) = matches.next() {
-            if matches.next().is_none() {
-                return self.app_for_progid(id);
-            }
-        }
-        let stem = executable_stem(path).unwrap_or(path);
-        application(path, executable_name(stem), Some(path))
-    }
 }
 
 impl ApplicationRegistration {
@@ -304,7 +326,7 @@ fn application(id: &str, name: &str, executable: Option<&str>) -> ApplicationRef
 mod tests {
     use super::*;
     use crate::WindowsAdapter;
-    use opendefaults_core::{CapabilityLevel, ChangeOutcome, PlatformAdapter};
+    use opendefaults_core::{AssociationRole, CapabilityLevel, ChangeOutcome, PlatformAdapter};
     use std::sync::{Arc, Mutex};
 
     struct FixtureQuery(Result<Option<&'static str>, ()>);
@@ -316,7 +338,7 @@ mod tests {
         ) -> Result<Option<String>, CoreError> {
             self.0
                 .map(|value| value.map(str::to_owned))
-                .map_err(|()| CoreError::PlatformError("shell query failed".into()))
+                .map_err(|()| CoreError::PlatformError("shell query failed (0x80070005)".into()))
         }
     }
 
@@ -400,15 +422,61 @@ mod tests {
     }
 
     #[test]
-    fn registry_candidate_remains_unconfirmed_when_shell_returns_none_or_fails() {
-        for result in [Ok(None), Err(()), Ok(Some(" "))] {
+    fn distinguishes_affirmative_absence_from_unidentified_shell_payloads() {
+        for (result, confidence) in [
+            (Ok(None), Confidence::High),
+            (Ok(Some(" ")), Confidence::Unknown),
+        ] {
             let adapter = WindowsAdapter::from_snapshot(fixture(), FixtureQuery(result));
-            let observed = adapter
-                .get_default(&AssociationKey::extension("pdf"))
-                .unwrap();
+            let key = AssociationKey::extension("pdf");
+            let observed = adapter.get_default(&key).unwrap();
             assert!(observed.handler.is_none());
-            assert_eq!(observed.confidence, Confidence::Unknown);
+            assert_eq!(observed.confidence, confidence);
+            let expected = adapter.compatible_apps(&key).unwrap().remove(0);
+            let verified = adapter.verify(&key, &expected).unwrap();
+            assert_eq!(verified.outcome, ChangeOutcome::Unknown);
+            assert!(verified.error.is_some());
         }
+    }
+
+    #[test]
+    fn catalog_shell_failure_preserves_other_rows_and_single_query_error() {
+        struct OneFailedQuery;
+
+        impl ShellAssociationQuery for OneFailedQuery {
+            fn query_current_default(
+                &self,
+                key: &AssociationKey,
+            ) -> Result<Option<String>, CoreError> {
+                if *key == AssociationKey::extension("pdf") {
+                    FixtureQuery(Err(())).query_current_default(key)
+                } else if *key == AssociationKey::protocol("https") {
+                    Ok(Some("MSEdgeHTM".into()))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+
+        let adapter = WindowsAdapter::from_snapshot(fixture(), OneFailedQuery);
+        let pdf = AssociationKey::extension("pdf");
+        let https = AssociationKey::protocol("https");
+        let catalog = adapter.list_associations().unwrap();
+        assert_eq!(catalog.len(), well_known_types().len());
+        let failed = catalog.iter().find(|row| row.key == pdf).unwrap();
+        assert_eq!(failed.confidence, Confidence::Unknown);
+        assert!(failed.handler.is_none());
+        assert!(failed.category.is_some());
+        assert!(failed.source.contains("0x80070005"));
+        let observed = catalog.iter().find(|row| row.key == https).unwrap();
+        assert_eq!(observed.native_type.as_deref(), Some("MSEdgeHTM"));
+        assert!(
+            matches!(adapter.get_default(&pdf), Err(CoreError::PlatformError(detail)) if detail.contains("0x80070005"))
+        );
+        let expected = adapter.compatible_apps(&pdf).unwrap().remove(0);
+        let verified = adapter.verify(&pdf, &expected).unwrap();
+        assert_eq!(verified.outcome, ChangeOutcome::Unknown);
+        assert!(verified.error.unwrap().contains("0x80070005"));
     }
 
     #[test]
@@ -431,9 +499,12 @@ mod tests {
 
     #[test]
     fn resolves_legacy_command_lines_with_or_without_quotes() {
-        for command in [
-            THUNDERBIRD_COMMAND,
-            r#"C:\Program Files\Mozilla Thunderbird\THUNDERBIRD.EXE "%1""#,
+        for (command, path) in [
+            (THUNDERBIRD_COMMAND, THUNDERBIRD_PATH),
+            (
+                r#"C:\Program Files\Mozilla Thunderbird\THUNDERBIRD.EXE "%1""#,
+                r"C:\Program Files\Mozilla Thunderbird\THUNDERBIRD.EXE",
+            ),
         ] {
             let adapter = WindowsAdapter::from_snapshot(fixture(), FixtureQuery(Ok(Some(command))));
             let observed = adapter
@@ -442,7 +513,8 @@ mod tests {
             let app = observed.handler.unwrap();
             assert_eq!(observed.native_type, None);
             assert_eq!(app.name, "Mozilla Thunderbird");
-            assert_eq!(app.executable_path.as_deref(), Some(THUNDERBIRD_PATH));
+            assert_eq!(app.native_id, path);
+            assert_eq!(app.executable_path.as_deref(), Some(path));
         }
 
         let command = r#"C:\Tools\Mail.exe "%1""#;
@@ -453,6 +525,105 @@ mod tests {
             .handler
             .unwrap();
         assert_eq!(app.native_id, r"C:\Tools\Mail.exe");
+    }
+
+    #[test]
+    fn verifies_protocol_only_with_an_explicit_reliable_progid() {
+        let key = AssociationKey::protocol("mailto");
+        for (value, outcome) in [
+            (
+                r#""C:\Program Files\Mozilla Thunderbird\thunderbird.exe" --other "%1""#,
+                ChangeOutcome::Unknown,
+            ),
+            ("thunderbird.exe", ChangeOutcome::Unknown),
+            ("THUNDERBIRD.URL.MAILTO", ChangeOutcome::Verified),
+            ("Other.Mail", ChangeOutcome::Conflict),
+            ("Unregistered.Mail", ChangeOutcome::Unknown),
+        ] {
+            let mut snapshot = fixture();
+            snapshot
+                .prog_ids
+                .insert("thunderbird.exe".into(), ProgIdMetadata::default());
+            snapshot
+                .prog_ids
+                .insert("other.mail".into(), ProgIdMetadata::default());
+            let adapter = WindowsAdapter::from_snapshot(snapshot, FixtureQuery(Ok(Some(value))));
+            let expected = adapter.compatible_apps(&key).unwrap().remove(0);
+            let verified = adapter.verify(&key, &expected).unwrap();
+            assert_eq!(verified.outcome, outcome, "Shell returned {value}");
+            if outcome == ChangeOutcome::Unknown {
+                assert!(verified.error.unwrap().contains("ProgID"));
+                assert!(verified.observed_after.unwrap().native_type.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn bare_command_name_is_ambiguous_for_protocols_even_with_a_matching_candidate() {
+        for value in ["MailClient.CmD", "MailClient.exe", "MailClient.ps1"] {
+            let snapshot = WindowsRegistrySnapshot {
+                prog_ids: BTreeMap::from([(value.to_ascii_lowercase(), ProgIdMetadata::default())]),
+                registered_applications: vec![ApplicationRegistration {
+                    name: "Mail Client".into(),
+                    file_associations: BTreeMap::from([(".eml".into(), value.into())]),
+                    url_associations: BTreeMap::from([("mailto".into(), value.into())]),
+                }],
+                ..Default::default()
+            };
+            let adapter = WindowsAdapter::from_snapshot(snapshot, FixtureQuery(Ok(Some(value))));
+            for (key, outcome) in [
+                (AssociationKey::protocol("mailto"), ChangeOutcome::Unknown),
+                (AssociationKey::extension("eml"), ChangeOutcome::Verified),
+            ] {
+                let expected = adapter.compatible_apps(&key).unwrap().remove(0);
+                assert_eq!(expected.native_id, value);
+                let verified = adapter.verify(&key, &expected).unwrap();
+                assert_eq!(
+                    verified.outcome, outcome,
+                    "Shell returned {value} for {key:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn verifies_protocol_with_an_applications_qualified_progid() {
+        let key = AssociationKey::protocol("mailto");
+        let progid = r"Applications\editor.exe";
+        let command_shaped = r"Applications\cmd --open";
+        let command_with_exe_argument = r"Applications\editor.exe helper.exe";
+        let snapshot = WindowsRegistrySnapshot {
+            prog_ids: [progid, command_shaped, command_with_exe_argument]
+                .into_iter()
+                .map(|id| (id.to_ascii_lowercase(), ProgIdMetadata::default()))
+                .collect(),
+            registered_applications: vec![ApplicationRegistration {
+                name: "Editor".into(),
+                url_associations: BTreeMap::from([("mailto".into(), progid.into())]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for (value, outcome) in [
+            (r"APPLICATIONS\EDITOR.EXE", ChangeOutcome::Verified),
+            ("editor.exe", ChangeOutcome::Unknown),
+            (r"C:\Tools\editor.exe", ChangeOutcome::Unknown),
+            (r#"editor.exe "%1""#, ChangeOutcome::Unknown),
+            (r"Applications\editor.exe --open", ChangeOutcome::Unknown),
+            (command_shaped, ChangeOutcome::Unknown),
+            (command_with_exe_argument, ChangeOutcome::Unknown),
+            (r"Applications\unregistered.exe", ChangeOutcome::Unknown),
+        ] {
+            let adapter =
+                WindowsAdapter::from_snapshot(snapshot.clone(), FixtureQuery(Ok(Some(value))));
+            let expected = adapter.compatible_apps(&key).unwrap().remove(0);
+            assert_eq!(expected.native_id, progid);
+            let verified = adapter.verify(&key, &expected).unwrap();
+            assert_eq!(verified.outcome, outcome, "Shell returned {value}");
+            if outcome == ChangeOutcome::Unknown {
+                assert!(verified.observed_after.unwrap().native_type.is_none());
+            }
+        }
     }
 
     #[test]
@@ -579,6 +750,43 @@ mod tests {
                 Err(CoreError::InvalidInput(_))
             ));
         }
+    }
+
+    #[test]
+    fn rejects_content_types_and_role_specific_guidance() {
+        let adapter = WindowsAdapter::from_snapshot(fixture(), FixtureQuery(Ok(None)));
+        let pdf = AssociationKey::extension("pdf");
+        let expected = adapter.compatible_apps(&pdf).unwrap().remove(0);
+        let specific_role = AssociationKey {
+            role: Some(AssociationRole::Editor),
+            ..pdf.clone()
+        };
+        for key in [
+            AssociationKey::content_type("application/pdf"),
+            specific_role,
+        ] {
+            assert!(matches!(
+                adapter.get_default(&key),
+                Err(CoreError::Unsupported(_))
+            ));
+            assert!(matches!(
+                adapter.compatible_apps(&key),
+                Err(CoreError::Unsupported(_))
+            ));
+            assert!(matches!(
+                adapter.plan_change(&key, &expected),
+                Err(CoreError::Unsupported(_))
+            ));
+            assert!(matches!(
+                adapter.open_system_settings(Some(&key)),
+                Err(CoreError::Unsupported(_))
+            ));
+        }
+        let all_roles = AssociationKey {
+            role: Some(AssociationRole::All),
+            ..pdf
+        };
+        assert!(adapter.plan_change(&all_roles, &expected).is_ok());
     }
 
     #[cfg(not(target_os = "windows"))]

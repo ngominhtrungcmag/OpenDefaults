@@ -5,8 +5,9 @@ use std::{
 };
 
 use opendefaults_core::{
-    ApplicationRef, AssociationKey, ChangePlan, ChangeResult, CoreError, DoctorReport,
-    ObservedAssociation, OpenDefaultsService, PlatformAdapter, PlatformCapabilities,
+    ApplicationRef, AssociationKey, ChangeOutcome, ChangePlan, ChangeResult, CoreError,
+    DoctorReport, ObservedAssociation, OpenDefaultsService, PlatformAdapter, PlatformCapabilities,
+    PlatformKind,
 };
 use serde::Serialize;
 use tauri::{State, Window};
@@ -61,6 +62,7 @@ struct PreparedEntry {
 }
 
 struct AppState<A: PlatformAdapter> {
+    platform: PlatformKind,
     service: Arc<OpenDefaultsService<A>>,
     pending_plans: Arc<Mutex<HashMap<String, PreparedEntry>>>,
 }
@@ -68,6 +70,7 @@ struct AppState<A: PlatformAdapter> {
 impl<A: PlatformAdapter + 'static> AppState<A> {
     fn new(adapter: A) -> Self {
         Self {
+            platform: adapter.platform(),
             service: Arc::new(OpenDefaultsService::new(adapter)),
             pending_plans: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -85,6 +88,7 @@ impl<A: PlatformAdapter + 'static> AppState<A> {
             ));
         }
         let state = Self {
+            platform: self.platform.clone(),
             service: Arc::clone(&self.service),
             pending_plans: Arc::clone(&self.pending_plans),
         };
@@ -141,6 +145,7 @@ impl<A: PlatformAdapter + 'static> AppState<A> {
         &self,
         key: &AssociationKey,
         expected: &ApplicationRef,
+        expected_native_type: Option<&str>,
     ) -> Result<ChangeResult, CoreError> {
         if expected.native_id.trim().is_empty() || expected.native_id.chars().any(char::is_control)
         {
@@ -148,7 +153,31 @@ impl<A: PlatformAdapter + 'static> AppState<A> {
                 "invalid expected handler native ID".into(),
             ));
         }
-        self.service.verify(key, expected)
+        let mut result = self.service.verify(key, expected)?;
+        if let Some(expected_type) = expected_native_type
+            .filter(|_| matches!(self.platform, PlatformKind::MacOs | PlatformKind::Linux))
+        {
+            match result
+                .observed_after
+                .as_ref()
+                .and_then(|row| row.native_type.as_deref())
+            {
+                Some(actual_type) if actual_type == expected_type => {}
+                Some(actual_type) => {
+                    result.outcome = ChangeOutcome::Conflict;
+                    result.error = Some(format!(
+                        "The preview targeted {expected_type}. The association now maps to {actual_type}. Prepare a new change to review the current scope."
+                    ));
+                }
+                None => {
+                    result.outcome = ChangeOutcome::Unknown;
+                    result.error = Some(
+                        "The current native type could not be determined. Refresh and verify again.".into(),
+                    );
+                }
+            }
+        }
+        Ok(result)
     }
 }
 
@@ -251,11 +280,12 @@ async fn verify_change(
     window: Window,
     key: AssociationKey,
     expected: ApplicationRef,
+    expected_native_type: Option<String>,
     state: State<'_, AppState<NativeAdapter>>,
 ) -> Result<ChangeResult, CommandError> {
     state
         .dispatch(window.label(), move |state| {
-            Ok(state.verify(&key, &expected)?)
+            Ok(state.verify(&key, &expected, expected_native_type.as_deref())?)
         })
         .await
 }
@@ -304,7 +334,7 @@ pub fn run() -> tauri::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opendefaults_core::{mock::MockPlatformAdapter, CapabilityLevel, ChangeOutcome};
+    use opendefaults_core::{mock::MockPlatformAdapter, CapabilityLevel};
     use tauri::async_runtime::block_on;
 
     fn app(id: &str) -> ApplicationRef {
@@ -408,10 +438,46 @@ mod tests {
     }
 
     #[test]
+    fn verify_checks_previewed_native_scope_on_direct_write_platforms() {
+        let key = AssociationKey::extension("md");
+        let editor = app("editor");
+        for platform in [
+            PlatformKind::MacOs,
+            PlatformKind::Linux,
+            PlatformKind::Windows,
+        ] {
+            for (actual_type, scoped_outcome) in [
+                (Some("previewed"), ChangeOutcome::Verified),
+                (Some("remapped"), ChangeOutcome::Conflict),
+                (None, ChangeOutcome::Unknown),
+            ] {
+                let mut observation =
+                    MockPlatformAdapter::association(key.clone(), Some(editor.clone()));
+                observation.native_type = actual_type.map(str::to_owned);
+                let state = AppState::new(
+                    MockPlatformAdapter::new()
+                        .with_platform(platform.clone(), "test")
+                        .with_association(observation.clone()),
+                );
+                let result = state.verify(&key, &editor, Some("previewed")).unwrap();
+                let outcome = if platform == PlatformKind::Windows {
+                    ChangeOutcome::Verified
+                } else {
+                    scoped_outcome
+                };
+                assert_eq!(result.outcome, outcome, "{platform:?}, {actual_type:?}");
+                assert_eq!(result.observed_after, Some(observation));
+                assert_eq!(result.error.is_some(), outcome != ChangeOutcome::Verified);
+            }
+        }
+    }
+
+    #[test]
     fn verify_and_open_settings_delegate_to_service() {
         let key = AssociationKey::extension("md");
         let editor = app("editor.desktop");
         let adapter = MockPlatformAdapter::new()
+            .with_platform(PlatformKind::MacOs, "test")
             .with_association(MockPlatformAdapter::association(
                 key.clone(),
                 Some(editor.clone()),
@@ -423,7 +489,7 @@ mod tests {
             });
         let state = AppState::new(adapter);
         let verified =
-            block_on(state.dispatch("main", move |state| Ok(state.verify(&key, &editor)?)));
+            block_on(state.dispatch("main", move |state| Ok(state.verify(&key, &editor, None)?)));
         assert_eq!(verified.unwrap().outcome, ChangeOutcome::Verified);
         let settings = block_on(state.dispatch("main", |state| {
             Ok(state.service.open_system_settings(None)?)

@@ -1,9 +1,19 @@
+//! Run the native XDG smoke on Linux with
+//! `cargo test --locked -p opendefaults-platform-linux native_xdg_read_only_smoke`.
+//! For separate desktop QA, run `opendefaults get text/plain --json` and
+//! `gio mime text/plain` as the same non-root user in a logged-in session.
+//! Compare desktop IDs and record the distro, desktop, and GIO version. Repeat
+//! with `x-scheme-handler/https` in GIO and `opendefaults get https --json`.
+//! Record a fallback or disagreement as such. The adapter reads XDG files, and
+//! the smoke test needs neither GIO nor a desktop session.
+
 use crate::LinuxAdapter;
 use chrono::Utc;
 use opendefaults_core::{
     infer_portable_alias, well_known_types, ApplicationRef, AssociationKey, AssociationKind,
-    Capability, CapabilityLevel, ChangeOutcome, ChangePlan, ChangeResult, Confidence, CoreError,
-    ObservedAssociation, PlatformAdapter, PlatformCapabilities, PlatformKind,
+    AssociationRole, Capability, CapabilityLevel, ChangeOutcome, ChangePlan, ChangeResult,
+    Confidence, CoreError, ObservedAssociation, PlatformAdapter, PlatformCapabilities,
+    PlatformKind,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -12,6 +22,14 @@ use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 mod write;
+
+const AMBIGUOUS_EXTENSION: &str =
+    "This extension maps to multiple or case-dependent XDG types; use an explicit MIME type";
+const ROLE_UNSUPPORTED: &str = "XDG uses one default per MIME type; choose the All role";
+
+fn supports_write_role(key: &AssociationKey) -> bool {
+    matches!(key.role, None | Some(AssociationRole::All))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XdgEnv {
@@ -114,11 +132,13 @@ impl PlatformAdapter for LinuxAdapter {
     }
 
     fn capabilities(&self) -> Result<PlatformCapabilities, CoreError> {
-        let env = self.env()?;
         #[cfg(unix)]
-        let notes = write::config_dir(env).err().map(str::to_owned);
+        let notes = write::config_dir(self.env()?).err().map(str::to_owned);
         #[cfg(not(unix))]
-        let notes = Some("XDG writes require Unix".into());
+        let notes = {
+            self.env()?;
+            Some("XDG writes require Unix".into())
+        };
         let capability = write_capability(notes);
         Ok(PlatformCapabilities {
             platform: self.platform(),
@@ -201,24 +221,27 @@ impl PlatformAdapter for LinuxAdapter {
         validate_key(key)?;
         let snapshot = XdgSnapshot::load(env)?;
         let observed = snapshot.observe(key);
-        let mut native_affected_keys = Vec::new();
         let mut warnings = Vec::new();
-        let limitation = if let Some(mime) = observed.native_type.as_deref() {
-            native_affected_keys.push(mime.to_owned());
-            let extensions = snapshot.extensions_for_mime(mime);
-            if extensions.len() > 1 {
+        let native_affected_keys = observed
+            .native_type
+            .as_deref()
+            .map(|mime| snapshot.affected_keys(mime))
+            .unwrap_or_default();
+        let limitation = if !supports_write_role(key) {
+            Some(ROLE_UNSUPPORTED)
+        } else if snapshot.extension_is_ambiguous(key) {
+            Some(AMBIGUOUS_EXTENSION)
+        } else if let Some(mime) = observed.native_type.as_deref() {
+            if native_affected_keys.len() > 2 {
                 warnings.push(format!(
                     "Multiple extensions share the XDG MIME type {mime}"
                 ));
             }
-            native_affected_keys.extend(extensions.into_iter().map(|ext| format!(".{ext}")));
             #[cfg(unix)]
             {
-                match write::target(env, snapshot, mime, &app.native_id) {
-                    Ok(path) => {
-                        if path.file_name().is_some_and(|name| name != "mimeapps.list") {
-                            warnings.push("An active desktop-specific default takes precedence over mimeapps.list and will be updated".into());
-                        }
+                match write::preview_destination(env, snapshot, mime, &app.native_id) {
+                    Ok(note) => {
+                        warnings.push(note);
                         None
                     }
                     Err(reason) => Some(reason),
@@ -244,7 +267,7 @@ impl PlatformAdapter for LinuxAdapter {
 
     fn apply_change(&self, plan: &ChangePlan) -> Result<ChangeResult, CoreError> {
         #[cfg(unix)]
-        return write::apply(self, self.env()?, plan);
+        return write::apply(self.env()?, plan);
         #[cfg(not(unix))]
         {
             self.env()?;
@@ -258,20 +281,11 @@ impl PlatformAdapter for LinuxAdapter {
         key: &AssociationKey,
         expected: &ApplicationRef,
     ) -> Result<ChangeResult, CoreError> {
-        let observed = self.get_default(key)?;
-        let matches = observed
-            .handler
-            .as_ref()
-            .is_some_and(|handler| handler.native_id == expected.native_id);
-        Ok(ChangeResult {
-            outcome: if matches {
-                ChangeOutcome::Verified
-            } else {
-                ChangeOutcome::Conflict
-            },
-            observed_after: Some(observed),
-            error: (!matches).then(|| "observed handler differs from expected".into()),
-        })
+        validate_key(key)?;
+        if !supports_write_role(key) {
+            return Err(CoreError::Unsupported(ROLE_UNSUPPORTED.into()));
+        }
+        Ok(XdgSnapshot::load(self.env()?)?.verify(key, &expected.native_id, None))
     }
 
     fn open_system_settings(
@@ -326,15 +340,29 @@ struct XdgSnapshot {
     apps: DesktopApps,
     declared: HashMap<String, Vec<String>>,
     files: Vec<MimeApps>,
-    globs: HashMap<String, (u8, String)>,
+    globs: HashMap<String, ExtensionGlobs>,
     observed_at: chrono::DateTime<Utc>,
 }
 
 impl XdgSnapshot {
     fn load(env: &XdgEnv) -> Result<Self, CoreError> {
+        Self::load_with_destination(env, None)
+    }
+
+    fn load_with_destination(
+        env: &XdgEnv,
+        destination: Option<(&Path, Option<&str>)>,
+    ) -> Result<Self, CoreError> {
         let mut files = Vec::new();
         for root in roots(&env.config_home, &env.config_dirs) {
-            read_mime_files(root, &env.current_desktop, 0, false, &mut files)?;
+            read_mime_files(
+                root,
+                &env.current_desktop,
+                0,
+                false,
+                &mut files,
+                destination,
+            )?;
         }
         let mut globs = HashMap::new();
         for (rank, root) in data_roots(env) {
@@ -344,6 +372,7 @@ impl XdgSnapshot {
                 rank,
                 rank > 0,
                 &mut files,
+                destination,
             )?;
             if let Some(content) = read_config(&root.join("mime/globs2"))? {
                 load_globs(&content, &mut globs);
@@ -374,12 +403,36 @@ impl XdgSnapshot {
         match key.kind {
             AssociationKind::Protocol => Some(format!("x-scheme-handler/{value}")),
             AssociationKind::ContentType => value.contains('/').then_some(value),
-            AssociationKind::Extension => self
-                .globs
-                .get(&value)
-                .map(|(_, mime)| mime.clone())
-                .or_else(|| common_extension_mime(&value).map(str::to_owned)),
+            AssociationKind::Extension => self.preferred_extension_mime(&value).map(str::to_owned),
         }
+    }
+
+    fn preferred_extension_mime(&self, extension: &str) -> Option<&str> {
+        self.globs
+            .get(extension)
+            .and_then(|globs| globs.primary.as_ref()?.1.first().map(String::as_str))
+            .or_else(|| common_extension_mime(extension))
+    }
+
+    fn extension_is_ambiguous(&self, key: &AssociationKey) -> bool {
+        if key.kind != AssociationKind::Extension {
+            return false;
+        }
+        let extension = key.value.to_ascii_lowercase();
+        let preferred = self.preferred_extension_mime(&extension);
+        self.globs
+            .get(&extension)
+            .is_some_and(|globs| globs.possible_mimes().any(|mime| Some(mime) != preferred))
+    }
+
+    fn affected_keys(&self, mime: &str) -> Vec<String> {
+        std::iter::once(mime.to_owned())
+            .chain(
+                self.extensions_for_mime(mime)
+                    .into_iter()
+                    .map(|ext| format!(".{ext}")),
+            )
+            .collect()
     }
 
     fn extensions_for_mime(&self, mime: &str) -> BTreeSet<&str> {
@@ -394,11 +447,10 @@ impl XdgSnapshot {
             )
             .chain(COMMON_EXTENSION_MIMES.iter().map(|(ext, _)| *ext))
             .filter(|ext| {
-                self.globs
-                    .get(*ext)
-                    .map(|(_, mime)| mime.as_str())
-                    .or_else(|| common_extension_mime(ext))
-                    == Some(mime)
+                self.preferred_extension_mime(ext) == Some(mime)
+                    || self.globs.get(*ext).is_some_and(|globs| {
+                        globs.possible_mimes().any(|candidate| candidate == mime)
+                    })
             })
             .collect()
     }
@@ -475,6 +527,40 @@ impl XdgSnapshot {
             source: source.into(),
             observed_at: self.observed_at,
             confidence,
+        }
+    }
+
+    fn verify(&self, key: &AssociationKey, id: &str, planned_mime: Option<&str>) -> ChangeResult {
+        let observed = self.observe(key);
+        let (outcome, error) =
+            if planned_mime.is_some() && observed.native_type.as_deref() != planned_mime {
+                (
+                    ChangeOutcome::Conflict,
+                    Some("The XDG MIME mapping changed since the plan was prepared"),
+                )
+            } else if self.extension_is_ambiguous(key) {
+                (ChangeOutcome::Unknown, Some(AMBIGUOUS_EXTENSION))
+            } else if observed.confidence != Confidence::High {
+                (
+                    ChangeOutcome::Unknown,
+                    Some("No explicit XDG default could be verified"),
+                )
+            } else if observed
+                .handler
+                .as_ref()
+                .is_some_and(|handler| handler.native_id == id)
+            {
+                (ChangeOutcome::Verified, None)
+            } else {
+                (
+                    ChangeOutcome::Conflict,
+                    Some("Observed XDG default differs from expected"),
+                )
+            };
+        ChangeResult {
+            outcome,
+            observed_after: Some(observed),
+            error: error.map(str::to_owned),
         }
     }
 }
@@ -708,6 +794,7 @@ fn read_mime_files(
     rank: usize,
     legacy: bool,
     files: &mut Vec<MimeApps>,
+    destination: Option<(&Path, Option<&str>)>,
 ) -> Result<(), CoreError> {
     for desktop in desktops {
         if !desktop.is_empty()
@@ -716,14 +803,14 @@ fn read_mime_files(
                 .all(|ch| ch.is_ascii_alphanumeric() || b"_+-".contains(&ch))
         {
             let name = format!("{}-mimeapps.list", desktop.to_ascii_lowercase());
-            read_mime_file(&dir.join(name), rank, false, files)?;
+            read_mime_file(&dir.join(name), rank, false, files, destination)?;
         }
     }
     // Desktop-specific files may only define defaults. The generic user file
     // also carries Added/Removed Associations.
-    read_mime_file(&dir.join("mimeapps.list"), rank, true, files)?;
+    read_mime_file(&dir.join("mimeapps.list"), rank, true, files, destination)?;
     if legacy {
-        read_mime_file(&dir.join("defaults.list"), rank, false, files)?;
+        read_mime_file(&dir.join("defaults.list"), rank, false, files, destination)?;
     }
     Ok(())
 }
@@ -733,15 +820,24 @@ fn read_mime_file(
     rank: usize,
     allow_overrides: bool,
     files: &mut Vec<MimeApps>,
+    destination: Option<(&Path, Option<&str>)>,
 ) -> Result<(), CoreError> {
-    if let Some(content) = read_config(path)? {
+    let from_disk;
+    let content = match destination {
+        Some((destination_path, content)) if destination_path == path => content,
+        _ => {
+            from_disk = read_config(path)?;
+            from_disk.as_deref()
+        }
+    };
+    if let Some(content) = content {
         let mut file = MimeApps {
             rank,
             #[cfg(unix)]
             path: path.to_owned(),
             ..MimeApps::default()
         };
-        for (group, key, value) in fields(&content) {
+        for (group, key, value) in fields(content) {
             let map = match group {
                 "Default Applications" => &mut file.defaults,
                 "Added Associations" if allow_overrides => &mut file.added,
@@ -773,8 +869,31 @@ fn mime_type(value: &str) -> Option<String> {
     Some(mime)
 }
 
-// shortcut: extension keys lack filename case and contents, use full MIME detection for file-based lookups.
-fn load_globs(content: &str, globs: &mut HashMap<String, (u8, String)>) {
+#[derive(Default)]
+struct ExtensionGlobs {
+    primary: Option<(u8, Vec<String>)>,
+    case_sensitive: Vec<(u8, String)>,
+}
+
+impl ExtensionGlobs {
+    fn possible_mimes(&self) -> impl Iterator<Item = &str> {
+        self.primary
+            .iter()
+            .flat_map(|(_, mimes)| mimes.iter().map(String::as_str))
+            .chain(self.case_sensitive.iter().filter_map(|(weight, mime)| {
+                (*weight
+                    >= self
+                        .primary
+                        .as_ref()
+                        .map(|(weight, _)| *weight)
+                        .unwrap_or(0))
+                .then_some(mime.as_str())
+            }))
+    }
+}
+
+// shortcut: extension keys model simple suffix globs, use full MIME detection for file-based lookups.
+fn load_globs(content: &str, globs: &mut HashMap<String, ExtensionGlobs>) {
     for line in content.lines() {
         let mut parts = line.split(':');
         let (Some(weight), Some(mime), Some(pattern)) = (parts.next(), parts.next(), parts.next())
@@ -788,18 +907,25 @@ fn load_globs(content: &str, globs: &mut HashMap<String, (u8, String)>) {
         ) else {
             continue;
         };
+        if AssociationKey::parse(format!(".{ext}")).is_err() {
+            continue;
+        }
+        let entry = globs.entry(ext.to_ascii_lowercase()).or_default();
         if parts
             .next()
             .is_some_and(|flags| flags.split(',').any(|flag| flag == "cs"))
-            || AssociationKey::parse(format!(".{ext}")).is_err()
         {
-            continue;
-        }
-        let entry = globs
-            .entry(ext.to_ascii_lowercase())
-            .or_insert_with(|| (weight, mime.clone()));
-        if weight > entry.0 {
-            *entry = (weight, mime);
+            entry.case_sensitive.push((weight, mime));
+        } else {
+            match &mut entry.primary {
+                Some((best, mimes)) if weight == *best => {
+                    if !mimes.contains(&mime) {
+                        mimes.push(mime);
+                    }
+                }
+                Some((best, _)) if weight < *best => {}
+                _ => entry.primary = Some((weight, vec![mime])),
+            }
         }
     }
 }
@@ -848,13 +974,13 @@ mod tests {
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-    struct Fixture {
+    pub(super) struct Fixture {
         root: PathBuf,
         env: XdgEnv,
     }
 
     impl Fixture {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let root = loop {
                 let root = std::env::temp_dir().join(format!(
                     "opendefaults-linux-{}-{}",
@@ -877,7 +1003,7 @@ mod tests {
             Self { root, env }
         }
 
-        fn write(&self, path: impl AsRef<Path>, content: &str) -> PathBuf {
+        pub(super) fn write(&self, path: impl AsRef<Path>, content: &str) -> PathBuf {
             let path = self.root.join(path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, content).unwrap();
@@ -1095,15 +1221,206 @@ mod tests {
             adapter.verify(&md, &editor).unwrap().outcome,
             ChangeOutcome::Conflict
         );
+        fixture.write("config/mimeapps.list", "[Default Applications]\n");
+        let result = adapter.verify(&md, &editor).unwrap();
+        assert_eq!(result.outcome, ChangeOutcome::Unknown);
+        assert_eq!(
+            result.observed_after.unwrap().handler.unwrap().native_id,
+            editor.native_id
+        );
+        assert_eq!(
+            adapter
+                .verify(&AssociationKey::content_type("text/plain"), &editor)
+                .unwrap()
+                .outcome,
+            ChangeOutcome::Unknown
+        );
+    }
+
+    #[test]
+    fn verification_rejects_specific_roles_for_an_explicit_default() {
+        let fixture = Fixture::new();
+        fixture.app("data", "editor.desktop", "text/plain", "");
+        fixture.write(
+            "config/mimeapps.list",
+            "[Default Applications]\ntext/plain=editor.desktop;\n",
+        );
+        let adapter = fixture.adapter();
+        let mut key = AssociationKey::content_type("text/plain");
+        let expected = adapter.get_default(&key).unwrap().handler.unwrap();
+
+        for role in [None, Some(AssociationRole::All)] {
+            key.role = role;
+            let result = adapter.verify(&key, &expected).unwrap();
+            assert_eq!(result.outcome, ChangeOutcome::Verified);
+            assert_eq!(result.observed_after.unwrap().confidence, Confidence::High);
+        }
+
+        for role in [
+            AssociationRole::Viewer,
+            AssociationRole::Editor,
+            AssociationRole::Shell,
+        ] {
+            key.role = Some(role);
+            assert!(matches!(
+                adapter.verify(&key, &expected).unwrap_err(),
+                CoreError::Unsupported(message) if message == ROLE_UNSUPPORTED
+            ));
+        }
+    }
+
+    #[test]
+    fn verification_of_a_plan_rejects_a_new_mime_with_the_same_explicit_default() {
+        let fixture = Fixture::new();
+        fixture.app("data", "editor.desktop", "text/plain;text/markdown", "");
+        fixture.write(
+            "config/mimeapps.list",
+            "[Default Applications]\ntext/plain=editor.desktop;\ntext/markdown=editor.desktop;\n",
+        );
+        fixture.write("data/mime/globs2", "50:text/plain:*.md\n");
+        let snapshot = XdgSnapshot::load(&fixture.env).unwrap();
+        let result = snapshot.verify(
+            &AssociationKey::extension("md"),
+            "editor.desktop",
+            Some("text/markdown"),
+        );
+        assert_eq!(result.outcome, ChangeOutcome::Conflict);
+        let observed = result.observed_after.unwrap();
+        assert_eq!(observed.native_type.as_deref(), Some("text/plain"));
+        assert_eq!(observed.confidence, Confidence::High);
     }
 
     #[cfg(unix)]
     mod writes {
         use super::*;
 
+        fn writable_fixture() -> Option<Fixture> {
+            (write::effective_uid() != 0).then(Fixture::new)
+        }
+
+        #[test]
+        fn refuses_elevated_writes_before_creating_the_config_directory() {
+            if write::effective_uid() != 0 {
+                return;
+            }
+            let fixture = Fixture::new();
+            fixture.app("data", "editor.desktop", "text/plain", "");
+            let adapter = fixture.adapter();
+            let app = adapter.list_apps().unwrap().remove(0);
+            let mut plan = adapter
+                .plan_change(&AssociationKey::extension("txt"), &app)
+                .unwrap();
+            assert_eq!(plan.capability.write, CapabilityLevel::Unsupported);
+            plan.capability.write = CapabilityLevel::DirectWrite;
+            assert_eq!(
+                adapter.apply_change(&plan).unwrap().outcome,
+                ChangeOutcome::Unsupported
+            );
+            assert!(!fixture.env.config_home.exists());
+        }
+
+        #[test]
+        fn rejects_changed_extension_scope_and_destination_with_the_same_default() {
+            let Some(fixture) = writable_fixture() else {
+                return;
+            };
+            fixture.app("data", "old.desktop", "image/jpeg", "");
+            fixture.app("data", "new.desktop", "image/jpeg", "");
+            let original = "[Default Applications]\nimage/jpeg=old.desktop;\n";
+            let generic = fixture.write("config/mimeapps.list", original);
+            let adapter = fixture.adapter();
+            let key = AssociationKey::extension("jpg");
+            let app = adapter.list_apps().unwrap().remove(0);
+            let plan = adapter.plan_change(&key, &app).unwrap();
+            let globs = fixture.write("data/mime/globs2", "50:image/jpeg:*.jpe\n");
+            assert_eq!(
+                adapter.apply_change(&plan).unwrap().outcome,
+                ChangeOutcome::Conflict
+            );
+            assert_eq!(fs::read_to_string(&generic).unwrap(), original);
+
+            fs::remove_file(globs).unwrap();
+            let desktop = fixture.write("config/gnome-mimeapps.list", original);
+            assert_eq!(
+                adapter.apply_change(&plan).unwrap().outcome,
+                ChangeOutcome::Conflict
+            );
+            assert_eq!(fs::read_to_string(&desktop).unwrap(), original);
+            assert_eq!(fs::read_to_string(generic).unwrap(), original);
+        }
+
+        #[test]
+        fn rejects_role_specific_writes_and_allows_all_roles() {
+            let Some(fixture) = writable_fixture() else {
+                return;
+            };
+            fixture.app("data", "editor.desktop", "text/plain", "");
+            let adapter = fixture.adapter();
+            let app = adapter.list_apps().unwrap().remove(0);
+            let mut key = AssociationKey::extension("txt");
+            key.role = Some(AssociationRole::All);
+            let plan = adapter.plan_change(&key, &app).unwrap();
+            assert_eq!(plan.capability.write, CapabilityLevel::DirectWrite);
+            for role in [
+                AssociationRole::Viewer,
+                AssociationRole::Editor,
+                AssociationRole::Shell,
+            ] {
+                let mut changed = plan.clone();
+                changed.key.role = Some(role);
+                let refused = adapter.plan_change(&changed.key, &app).unwrap();
+                assert_eq!(refused.capability.write, CapabilityLevel::Unsupported);
+                assert_eq!(refused.capability.notes.as_deref(), Some(ROLE_UNSUPPORTED));
+                assert_eq!(
+                    adapter.apply_change(&changed).unwrap().outcome,
+                    ChangeOutcome::Unsupported
+                );
+            }
+            assert!(!fixture.env.config_home.exists());
+            assert_eq!(
+                adapter.apply_change(&plan).unwrap().outcome,
+                ChangeOutcome::Verified
+            );
+        }
+
+        #[test]
+        fn rejects_ambiguous_extension_writes_but_accepts_explicit_mime() {
+            let Some(fixture) = writable_fixture() else {
+                return;
+            };
+            fixture.app("data", "editor.desktop", "text/plain", "");
+            let adapter = fixture.adapter();
+            let app = adapter.list_apps().unwrap().remove(0);
+            let ext = AssociationKey::extension("example");
+            let mime = AssociationKey::content_type("text/plain");
+            for glob in [
+                "50:text/markdown:*.example",
+                "60:text/markdown:*.Example:cs",
+            ] {
+                fixture.write(
+                    "data/mime/globs2",
+                    &format!("50:text/plain:*.example\n{glob}\n"),
+                );
+                let plan = adapter.plan_change(&ext, &app).unwrap();
+                assert_eq!(plan.capability.write, CapabilityLevel::Unsupported);
+                assert!(plan
+                    .capability
+                    .notes
+                    .unwrap()
+                    .contains("explicit MIME type"));
+            }
+            assert_eq!(
+                adapter.plan_change(&mime, &app).unwrap().capability.write,
+                CapabilityLevel::DirectWrite
+            );
+            assert!(!fixture.env.config_home.exists());
+        }
+
         #[test]
         fn writes_fresh_protocol_default_and_verifies() {
-            let fixture = Fixture::new();
+            let Some(fixture) = writable_fixture() else {
+                return;
+            };
             fixture.app("data", "browser.desktop", "x-scheme-handler/https", "");
             let adapter = fixture.adapter();
             let app = adapter.list_apps().unwrap().remove(0);
@@ -1124,11 +1441,13 @@ mod tests {
 
         #[test]
         fn preserves_unrelated_lines_and_cleans_removed_associations() {
-            let fixture = Fixture::new();
+            let Some(fixture) = writable_fixture() else {
+                return;
+            };
             fixture.app("data", "editor.desktop", "text/plain", "");
             let path = fixture.write(
                 "config/mimeapps.list",
-                "\u{feff}# keep\r\n[Default Applications]\r\ntext/plain=old.desktop;\r\nimage/png=viewer.desktop;\r\n\r\n[Removed Associations]\r\ntext/plain=editor.desktop;other.desktop;\r\n[Other]\r\ntext/plain=unchanged;",
+                "\u{feff}# keep\r\n[Default Applications]\r\ntext/plain=old.desktop;editor.desktop;other.desktop;old.desktop;\r\nimage/png=viewer.desktop;\r\n\r\n[Removed Associations]\r\ntext/plain=editor.desktop;other.desktop;\r\n[Other]\r\ntext/plain=unchanged;",
             );
             let adapter = fixture.adapter();
             let key = AssociationKey::extension("txt");
@@ -1140,8 +1459,15 @@ mod tests {
             );
             assert_eq!(
                 fs::read_to_string(&path).unwrap(),
-                "\u{feff}# keep\r\n[Default Applications]\r\ntext/plain=editor.desktop;\r\nimage/png=viewer.desktop;\r\n\r\n[Removed Associations]\r\ntext/plain=other.desktop;\r\n[Other]\r\ntext/plain=unchanged;"
+                "\u{feff}# keep\r\n[Default Applications]\r\ntext/plain=editor.desktop;old.desktop;other.desktop;\r\nimage/png=viewer.desktop;\r\n\r\n[Removed Associations]\r\ntext/plain=other.desktop;\r\n[Other]\r\ntext/plain=unchanged;"
             );
+            let before = fs::read_to_string(&path).unwrap();
+            let repeated = adapter.plan_change(&key, &app).unwrap();
+            assert_eq!(
+                adapter.apply_change(&repeated).unwrap().outcome,
+                ChangeOutcome::Verified
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), before);
 
             fs::write(
                 &path,
@@ -1161,7 +1487,9 @@ mod tests {
 
         #[test]
         fn rejects_unassociated_missing_and_invalid_desktop_ids_without_writing() {
-            let fixture = Fixture::new();
+            let Some(fixture) = writable_fixture() else {
+                return;
+            };
             fixture.app("data", "viewer.desktop", "image/png", "");
             let original = "# unchanged\n";
             let path = fixture.write("config/mimeapps.list", original);
@@ -1217,7 +1545,9 @@ mod tests {
         fn rejects_unavailable_try_exec_without_writing() {
             use std::os::unix::fs::PermissionsExt;
 
-            let fixture = Fixture::new();
+            let Some(fixture) = writable_fixture() else {
+                return;
+            };
             let executable = fixture.write("bin/editor", "");
             fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
             fixture.app(
@@ -1262,12 +1592,9 @@ mod tests {
         fn rejects_try_exec_without_owner_execute_permission() {
             use std::os::unix::fs::PermissionsExt;
 
-            // Root can execute a file with only the other execute bit set.
-            if unsafe { libc::getuid() } == 0 {
+            let Some(fixture) = writable_fixture() else {
                 return;
-            }
-
-            let fixture = Fixture::new();
+            };
             let executable = fixture.write("bin/editor", "");
             fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
             fixture.app(
@@ -1295,7 +1622,9 @@ mod tests {
 
         #[test]
         fn uses_highest_precedence_desktop_file_for_an_added_association() {
-            let fixture = Fixture::new();
+            let Some(fixture) = writable_fixture() else {
+                return;
+            };
             fixture.app("data", "old.desktop", "text/plain", "");
             fixture.app("data", "new.desktop", "image/png", "");
             let original = "[Default Applications]\ntext/plain=old.desktop;\n";
@@ -1314,7 +1643,7 @@ mod tests {
             );
             assert_eq!(
                 fs::read_to_string(active).unwrap(),
-                "[Default Applications]\ntext/plain=new.desktop;\n"
+                "[Default Applications]\ntext/plain=new.desktop;old.desktop;\n"
             );
             assert_eq!(fs::read_to_string(other).unwrap(), original);
             assert_eq!(fs::read_to_string(generic_path).unwrap(), generic);
@@ -1322,7 +1651,9 @@ mod tests {
 
         #[test]
         fn rejects_a_desktop_override_that_cannot_be_safely_targeted() {
-            let fixture = Fixture::new();
+            let Some(fixture) = writable_fixture() else {
+                return;
+            };
             fixture.app("data", "old.desktop", "text/plain", "");
             fixture.app("data", "new.desktop", "text/plain", "");
             let original = "[Default Applications]\ntext/plain=old.desktop;\n";
@@ -1372,7 +1703,9 @@ mod tests {
 
         #[test]
         fn concurrent_writers_preserve_unrelated_defaults_and_reject_stale_plans() {
-            let fixture = Fixture::new();
+            let Some(fixture) = writable_fixture() else {
+                return;
+            };
             let adapter = fixture.adapter();
             let path = fixture.write(
                 "config/mimeapps.list",
@@ -1434,8 +1767,58 @@ mod tests {
             assert!(contents.contains("image/png=untouched.desktop;\n"));
             assert!(contents.contains("image/jpeg=third.desktop;\n"));
             assert!(contents.contains("text/html=fourth.desktop;\n"));
-            assert!(!contents.contains("text/plain=old.desktop;\n"));
+            assert!(
+                contents.contains("text/plain=first.desktop;old.desktop;\n")
+                    || contents.contains("text/plain=second.desktop;old.desktop;\n")
+            );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_xdg_read_only_smoke() {
+        let adapter = LinuxAdapter::new();
+        let capabilities = adapter.capabilities().unwrap();
+        assert_eq!(capabilities.platform, PlatformKind::Linux);
+        assert!(capabilities.discovery);
+        assert!(adapter
+            .list_apps()
+            .unwrap()
+            .iter()
+            .all(|app| app.native_id.ends_with(".desktop")));
+        let associations = adapter.list_associations().unwrap();
+        for (key, mime) in [
+            (AssociationKey::protocol("https"), "x-scheme-handler/https"),
+            (AssociationKey::content_type("text/plain"), "text/plain"),
+        ] {
+            let observed = adapter.get_default(&key).unwrap();
+            assert_eq!(observed.native_type.as_deref(), Some(mime));
+            let compatible = adapter.compatible_apps(&key).unwrap();
+            if let Some(candidate) = compatible.first() {
+                let plan = adapter.plan_change(&key, candidate).unwrap();
+                assert_eq!(
+                    plan.native_affected_keys.first().map(String::as_str),
+                    Some(mime)
+                );
+            }
+            if let Some(handler) = observed.handler.as_ref() {
+                assert!(compatible
+                    .iter()
+                    .any(|app| app.native_id == handler.native_id));
+                let result = adapter.verify(&key, handler).unwrap();
+                let expected = if observed.confidence == Confidence::High {
+                    ChangeOutcome::Verified
+                } else {
+                    ChangeOutcome::Unknown
+                };
+                assert_eq!(result.outcome, expected);
+            } else {
+                assert!(compatible.is_empty());
+            }
+        }
+        assert!(associations
+            .iter()
+            .any(|item| item.key == AssociationKey::protocol("https")));
     }
 
     #[cfg(not(target_os = "linux"))]
