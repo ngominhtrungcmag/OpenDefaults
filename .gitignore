@@ -3,6 +3,7 @@
 .DS_Store
 *.swp
 .squad/
+/locks/
 node_modules/
 dist/
 .pnpm-store/
