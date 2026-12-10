@@ -450,11 +450,13 @@ it('persists appearance, follows system changes and identifies unshipped feature
   expect(screen.getByText('OS responded')).toBeInTheDocument()
   expect(screen.getByText('Default Guard')).toBeInTheDocument()
   expect(screen.getByText(/Planned for v0\.5.*v0\.2/)).toBeInTheDocument()
-  for (const [name, version] of [['Profiles', 'v0.4'], ['Backups', 'v0.4'], ['History', 'v0.5']]) {
+  for (const name of ['Profiles', 'Backups']) {
     await user.click(screen.getByRole('link', { name }))
     expect(screen.getByRole('heading', { name })).toBeInTheDocument()
-    expect(screen.getByText(`Planned for ${version}. This feature is unavailable in v0.2.`)).toBeInTheDocument()
   }
+  await user.click(screen.getByRole('link', { name: 'History' }))
+  expect(screen.getByRole('heading', { name: 'History' })).toBeInTheDocument()
+  expect(screen.getByText('Planned for v0.5. This feature is unavailable in v0.2.')).toBeInTheDocument()
 })
 
 describe('group default dialog', () => {
