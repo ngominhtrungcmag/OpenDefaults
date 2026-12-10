@@ -1,10 +1,10 @@
-import { AppWindow, Archive, File, History, Layers, LayoutGrid, Link2, Settings } from 'lucide-react'
+import { AppWindow, Archive, File, History, Layers, LayoutGrid, Link2, Rocket, Settings } from 'lucide-react'
 import type { Route } from '../types/opendefaults'
 
 const groups = [
   { label: 'Workspace', items: [
     ['overview', 'Overview', LayoutGrid], ['file-types', 'File Types', File],
-    ['applications', 'Applications', AppWindow], ['protocols', 'Protocols', Link2],
+    ['applications', 'Applications', AppWindow], ['protocols', 'Protocols', Link2], ['setup', 'Setup', Rocket],
   ] },
   { label: 'Management', items: [
     ['profiles', 'Profiles', Layers], ['backups', 'Backups', Archive],

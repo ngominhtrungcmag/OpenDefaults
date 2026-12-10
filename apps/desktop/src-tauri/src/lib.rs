@@ -9,6 +9,8 @@ use opendefaults_core::{
     DoctorReport, ObservedAssociation, OpenDefaultsService, PlatformAdapter, PlatformCapabilities,
     PlatformKind,
 };
+mod setup;
+
 use serde::Serialize;
 use tauri::{State, Window};
 
@@ -317,6 +319,7 @@ pub fn run() -> tauri::Result<()> {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::new(NativeAdapter::new()))
+        .manage(setup::SetupState::default())
         .invoke_handler(tauri::generate_handler![
             get_capabilities,
             list_apps,
@@ -327,7 +330,9 @@ pub fn run() -> tauri::Result<()> {
             apply_change,
             verify_change,
             open_system_settings,
-            get_doctor
+            get_doctor,
+            setup::run_setup,
+            setup::cancel_setup
         ])
         .run(tauri::generate_context!())
 }

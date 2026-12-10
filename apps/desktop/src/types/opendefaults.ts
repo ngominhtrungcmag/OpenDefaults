@@ -17,4 +17,4 @@ export interface DoctorReport { platform: PlatformKind; os_version: string; capa
 export interface PreparedPlan { plan_id: string; plan: ChangePlan }
 export interface CommandError { code: string; message: string }
 export type Category = 'All' | 'Code' | 'Media' | 'Documents' | 'Archives'
-export type Route = 'overview' | 'file-types' | 'applications' | 'protocols' | 'profiles' | 'backups' | 'history' | 'settings'
+export type Route = 'overview' | 'file-types' | 'applications' | 'protocols' | 'profiles' | 'backups' | 'history' | 'settings' | 'setup'

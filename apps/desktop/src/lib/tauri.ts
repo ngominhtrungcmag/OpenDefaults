@@ -14,5 +14,7 @@ export const tauri = {
   verifyChange: (key: AssociationKey, expected: ApplicationRef, expectedNativeType?: string) =>
     call<ChangeResult>('verify_change', { key, expected, expectedNativeType }),
   openSystemSettings: (key?: AssociationKey) => call<ChangeResult>('open_system_settings', { key: key ?? null }),
+  runSetup: (args: { dir: string | null; mode: string; profiles: string[]; ai: string | null; dryRun: boolean }) => call<void>('run_setup', args),
+  cancelSetup: () => call<void>('cancel_setup'),
   getDoctor: () => call<DoctorReport>('get_doctor'),
 }

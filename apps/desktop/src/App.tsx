@@ -11,12 +11,13 @@ import { FileTypesScreen } from './screens/FileTypesScreen'
 import { OverviewScreen } from './screens/OverviewScreen'
 import { PlaceholderScreen } from './screens/PlaceholderScreen'
 import { ProtocolsScreen } from './screens/ProtocolsScreen'
+import { SetupScreen } from './screens/SetupScreen'
 import { SettingsScreen } from './screens/SettingsScreen'
 import { useAppStore } from './store/useAppStore'
 import { applyTheme, colorScheme, useThemeStore } from './store/useThemeStore'
 import type { PickerRequest, Route } from './types/opendefaults'
 
-const routes: Route[] = ['overview', 'file-types', 'applications', 'protocols', 'profiles', 'backups', 'history', 'settings']
+const routes: Route[] = ['overview', 'file-types', 'applications', 'protocols', 'profiles', 'backups', 'history', 'settings', 'setup']
 
 export default function App() {
   const {
@@ -79,6 +80,7 @@ export default function App() {
     backups: <PlaceholderScreen name="Backups" version="v0.4" />,
     history: <PlaceholderScreen name="History" version="v0.5" />,
     settings: <SettingsScreen />,
+    setup: <SetupScreen />,
   }
   return <>
     <AppShell route={route} navigate={goTo} mainRef={main}>
