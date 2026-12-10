@@ -449,7 +449,7 @@ it('persists appearance, follows system changes and identifies unshipped feature
   expect(document.documentElement).toHaveAttribute('data-theme', 'light')
   expect(screen.getByText('OS responded')).toBeInTheDocument()
   expect(screen.getByText('Default Guard')).toBeInTheDocument()
-  expect(screen.getByText(/Planned for v0\.5.*v0\.2/)).toBeInTheDocument()
+  expect(screen.getByText(/Off by default\. Compares your defaults/)).toBeInTheDocument()
   for (const name of ['Profiles', 'Backups']) {
     await user.click(screen.getByRole('link', { name }))
     expect(screen.getByRole('heading', { name })).toBeInTheDocument()

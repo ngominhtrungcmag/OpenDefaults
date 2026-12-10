@@ -22,6 +22,10 @@ export interface PreparedRestore { plan_id: string; plan: RestorePlan }
 export interface HistoryApp { portable_alias: string | null; native_id: string; name: string }
 export interface HistoryEntry { version: number; id: string; timestamp: string; key: AssociationKey; before: HistoryApp | null; after: HistoryApp | null; outcome: ChangeOutcome; source: 'desktop' | 'cli' | 'restore' }
 export interface BackupInfo { id: string; name: string; created_at: string; entries: number }
+export interface GuardSettings { enabled: boolean; baseline_id: string | null; interval_minutes: number }
+export interface GuardDriftItem { key: AssociationKey; status: 'Unchanged' | 'MissingDefault' | 'AppUnavailable' | { Changed: { expected: { name: string }; actual: ApplicationRef } } }
+export interface GuardStatus { checked_at: string | null; drifted: GuardDriftItem[]; error: string | null }
+export interface GuardView { settings: GuardSettings; status: GuardStatus }
 export interface CommandError { code: string; message: string }
 export type Category = 'All' | 'Code' | 'Media' | 'Documents' | 'Archives'
 export type AssociationFilter = 'all' | 'no-default' | 'issues'

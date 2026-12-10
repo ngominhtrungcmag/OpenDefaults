@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
-import type { ApplicationRef, BackupInfo, HistoryEntry, PreparedRestore, RestorePlan, AssociationKey, ChangeResult, CommandError, DoctorReport, ObservedAssociation, PlatformCapabilities, PreparedPlan } from '../types/opendefaults'
+import type { ApplicationRef, BackupInfo, HistoryEntry, PreparedRestore, RestorePlan, AssociationKey, ChangeResult, CommandError, DoctorReport, ObservedAssociation, PlatformCapabilities, PreparedPlan, GuardSettings, GuardView } from '../types/opendefaults'
 export function commandError(error: unknown): CommandError { if (error && typeof error === 'object' && 'code' in error && 'message' in error) return { code: String(error.code), message: String(error.message) }; return { code: 'platform_error', message: error instanceof Error ? error.message : 'The desktop command failed.' } }
 function ensureRuntime() { if (!(window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) throw { code: 'unavailable', message: 'Open the OpenDefaults desktop app to read your operating system settings.' } satisfies CommandError }
 async function call<T>(command: string, args?: Record<string, unknown>): Promise<T> { try { ensureRuntime(); return await invoke<T>(command, args) } catch (error) { throw commandError(error) } }
@@ -25,5 +25,9 @@ export const tauri = {
   exportProfile: (path: string) => call<number>('export_profile', { path }),
   listHistory: () => call<HistoryEntry[]>('list_history'),
   planUndo: (id: string) => call<PreparedPlan>('plan_undo', { id }),
+  getGuard: () => call<GuardView>('get_guard'),
+  setGuard: (settings: GuardSettings) => call<GuardView>('set_guard', { settings }),
+  checkGuardNow: () => call<GuardView>('check_guard_now'),
+  planRestoreDrift: () => call<PreparedRestore>('plan_restore_drift'),
   getDoctor: () => call<DoctorReport>('get_doctor'),
 }

@@ -1,3 +1,4 @@
+import { GuardSettingsSection } from '../components/GuardSettings'
 import { StatusMessage } from '../components/StatusMessage'
 import { Button } from '../components/ui/button'
 import { capabilityLabels, platformLabel } from '../lib/presentation'
@@ -63,10 +64,7 @@ export function SettingsScreen() {
         </>}
         {error.doctor && <p className="muted">Diagnostics unavailable.</p>}
       </section>
-      <section className="settings-card">
-        <h2>Default Guard</h2>
-        <p className="muted">Planned for v0.5. Default Guard is unavailable in v0.2.</p>
-      </section>
+      <GuardSettingsSection />
     </div>
   </>
 }
