@@ -1,5 +1,5 @@
 # Proposed CLI and portable profiles
-GUI and CLI share the same Rust core and capability checks. Commands below are planned, not implemented.
+GUI and CLI share the same Rust core and capability checks. `backup create|restore`, `export` and `import` (JSON only) are implemented in v0.4; the rest below is planned.
 ```bash
 opendefaults apps list
 opendefaults associations list
@@ -25,3 +25,13 @@ associations:
     application: datagrip
 ```
 Resolve aliases via catalog of platform-specific bundle IDs, ProgIDs/registered application identities and desktop entry IDs; verify against installed apps, do not assume identifiers. Support explicit overrides and protocol entries. Validate schema, reject unsupported versions and duplicate conflicts, never install apps silently. Export observed snapshots separately from desired profiles; preserve native identity, OS and timestamp. Restore through same plan/apply/verify flow. JSON/YAML/TOML import/export planned; no secrets or executable commands in profiles.
+
+## Implemented in v0.4: snapshots and restore (core + CLI)
+```bash
+opendefaults backup create --output snap.json   # or: export; refuses to overwrite FILE
+opendefaults backup restore snap.json --dry-run # or: import; read-only plan, no changes
+opendefaults backup restore snap.json --yes     # plan, apply each key independently, report
+```
+- Format: JSON `version: 1` (`Profile` in core): `name`, `platform`, `os_version`, `created_at`, `entries[]` of `key` + `application {portable_alias, native_id, name}`. Unknown fields, other versions and duplicate keys are rejected. Home paths are redacted like `doctor`, so a redacted native ID restores as missing.
+- Restore resolves native ID first, then portable alias, by exact identity against installed apps (never installs). Per key status: `Ready`, `AlreadySet`, `MissingApp`, `Conflict` (ambiguous alias), `Error`; apply adds the normal `ChangeResult` (Windows stays `PendingUser`/guided, never reported as success).
+- Exit codes: 0 all ok, 3 partial, 1 nothing succeeded. Applying needs `--yes` or an interactive confirmation. YAML/TOML, `profile apply <name>` and desired-profile authoring remain planned.

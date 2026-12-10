@@ -2,6 +2,7 @@ pub mod adapter;
 pub mod catalog;
 pub mod error;
 pub mod models;
+pub mod profile;
 pub mod redact;
 pub mod service;
 
@@ -12,5 +13,6 @@ pub use adapter::PlatformAdapter;
 pub use catalog::{infer_portable_alias, resolve_app_query, well_known_types, WellKnownType};
 pub use error::CoreError;
 pub use models::*;
+pub use profile::*;
 pub use redact::redact_home_path;
 pub use service::OpenDefaultsService;

@@ -2,9 +2,10 @@ use std::sync::Mutex;
 
 use crate::redact::redact_diagnostic;
 use crate::{
-    resolve_app_query, ApplicationRef, AssociationKey, AssociationKind, CapabilityLevel,
-    ChangeOutcome, ChangePlan, ChangeResult, CoreError, DoctorReport, ObservedAssociation,
-    PlatformAdapter, PlatformCapabilities, PlatformKind,
+    infer_portable_alias, resolve_app_query, ApplicationRef, AssociationKey, AssociationKind,
+    CapabilityLevel, ChangeOutcome, ChangePlan, ChangeResult, CoreError, DoctorReport,
+    ObservedAssociation, PlatformAdapter, PlatformCapabilities, PlatformKind, Profile,
+    ProfileEntry, RestoreItem, RestorePlan, RestoreStatus, PROFILE_VERSION,
 };
 
 pub struct OpenDefaultsService<A: PlatformAdapter> {
@@ -210,8 +211,114 @@ impl<A: PlatformAdapter> OpenDefaultsService<A> {
     }
 
     pub fn doctor(&self) -> Result<DoctorReport, CoreError> {
-        let home = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).ok();
-        self.doctor_with_home(home.as_deref())
+        self.doctor_with_home(home_dir().as_deref())
+    }
+
+    /// Snapshot current defaults (only keys with an observed handler), redacting home paths.
+    pub fn capture_profile(&self, name: &str) -> Result<Profile, CoreError> {
+        self.capture_profile_with_home(name, home_dir().as_deref())
+    }
+
+    pub(crate) fn capture_profile_with_home(
+        &self,
+        name: &str,
+        home: Option<&str>,
+    ) -> Result<Profile, CoreError> {
+        let capabilities = self.adapter.capabilities()?;
+        let mut entries = Vec::new();
+        for association in self.adapter.list_associations()? {
+            let Some(app) = &association.handler else {
+                continue;
+            };
+            let mut entry = ProfileEntry::from_app(association.key, app);
+            entry.application.native_id = redact_diagnostic(&entry.application.native_id, home);
+            entry.application.name = redact_diagnostic(&entry.application.name, home);
+            if !entries.iter().any(|e: &ProfileEntry| e.key == entry.key) {
+                entries.push(entry);
+            }
+        }
+        Ok(Profile {
+            version: PROFILE_VERSION,
+            name: name.into(),
+            platform: capabilities.platform,
+            os_version: redact_diagnostic(&capabilities.os_version, home),
+            created_at: chrono::Utc::now(),
+            entries,
+        })
+    }
+
+    /// Read-only: resolve every entry against installed apps through the normal plan flow.
+    pub fn plan_restore(&self, profile: &Profile) -> Result<RestorePlan, CoreError> {
+        profile.validate()?;
+        Ok(RestorePlan {
+            profile_name: profile.name.clone(),
+            items: profile.entries.iter().map(|e| self.plan_entry(e)).collect(),
+        })
+    }
+
+    fn plan_entry(&self, entry: &ProfileEntry) -> RestoreItem {
+        let item = |status, plan, message: Option<String>| RestoreItem {
+            key: entry.key.clone(),
+            status,
+            plan,
+            result: None,
+            message,
+        };
+        let app = &entry.application;
+        let alias = app.portable_alias.as_deref();
+        for (query, by_alias) in [(Some(app.native_id.as_str()), false), (alias, true)] {
+            let Some(query) = query else { continue };
+            match self.plan_change(&entry.key, query) {
+                // plan_change falls back to substring matching; accept only exact identity here.
+                Ok(plan) if restore_match(&plan.desired_handler, query, by_alias) => {
+                    let current = plan
+                        .observed_before
+                        .as_ref()
+                        .and_then(|before| before.handler.as_ref());
+                    let status = if current.is_some_and(|c| {
+                        c.native_id
+                            .eq_ignore_ascii_case(&plan.desired_handler.native_id)
+                    }) {
+                        RestoreStatus::AlreadySet
+                    } else {
+                        RestoreStatus::Ready
+                    };
+                    return item(status, Some(plan), None);
+                }
+                Ok(_) | Err(CoreError::NotFound(_)) => {}
+                Err(CoreError::Ambiguous(_)) => {
+                    return item(
+                        RestoreStatus::Conflict,
+                        None,
+                        Some(format!("{query:?} matches several installed applications")),
+                    )
+                }
+                Err(error) => return item(RestoreStatus::Error, None, Some(error.to_string())),
+            }
+        }
+        item(
+            RestoreStatus::MissingApp,
+            None,
+            Some(format!("{} is not installed", app.name)),
+        )
+    }
+
+    /// Apply each Ready item independently; failures are recorded per key and never stop the batch.
+    pub fn apply_restore(&self, plan: &RestorePlan) -> RestorePlan {
+        let mut report = plan.clone();
+        for item in &mut report.items {
+            let (RestoreStatus::Ready, Some(change)) = (&item.status, &item.plan) else {
+                continue;
+            };
+            match self.apply_change(change) {
+                Ok(result) => item.result = Some(result),
+                Err(error) => {
+                    item.status = RestoreStatus::Error;
+                    item.message = Some(error.to_string());
+                }
+            }
+        }
+        report
     }
 
     fn doctor_with_home(&self, home: Option<&str>) -> Result<DoctorReport, CoreError> {
@@ -250,6 +357,21 @@ impl<A: PlatformAdapter> OpenDefaultsService<A> {
             checks,
             warnings: Vec::new(),
         })
+    }
+}
+
+fn home_dir() -> Option<String> {
+    std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).ok()
+}
+
+fn restore_match(app: &ApplicationRef, query: &str, by_alias: bool) -> bool {
+    if by_alias {
+        app.portable_alias
+            .as_deref()
+            .or_else(|| infer_portable_alias(&app.native_id, &app.name))
+            .is_some_and(|alias| alias.eq_ignore_ascii_case(query))
+    } else {
+        app.native_id.eq_ignore_ascii_case(query)
     }
 }
 
