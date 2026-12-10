@@ -5,6 +5,7 @@
 .squad/
 node_modules/
 dist/
+.pnpm-store/
 /apps/desktop/node_modules/
 /apps/desktop/dist/
 /apps/desktop/src-tauri/target/
