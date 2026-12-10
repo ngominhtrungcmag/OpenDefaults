@@ -10,6 +10,7 @@ use opendefaults_core::{
     PlatformKind, RestorePlan,
 };
 mod backups;
+mod guard;
 mod setup;
 
 use serde::Serialize;
@@ -81,7 +82,7 @@ impl<A: PlatformAdapter + 'static> AppState<A> {
         }
     }
 
-    async fn dispatch<T: Send + 'static>(
+    pub(crate) async fn dispatch<T: Send + 'static>(
         &self,
         window_label: &str,
         operation: impl FnOnce(Self) -> Result<T, CommandError> + Send + 'static,
@@ -324,6 +325,9 @@ pub fn run() -> tauri::Result<()> {
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::new(NativeAdapter::new()))
         .manage(setup::SetupState::default())
+        .manage(guard::GuardState::default())
+        .setup(|app| Ok(guard::setup(app.handle())?))
+        .on_window_event(guard::on_window_event)
         .invoke_handler(tauri::generate_handler![
             get_capabilities,
             list_apps,
@@ -342,6 +346,10 @@ pub fn run() -> tauri::Result<()> {
             backups::plan_restore_file,
             backups::apply_restore,
             backups::export_profile,
+            guard::get_guard,
+            guard::set_guard,
+            guard::check_guard_now,
+            guard::plan_restore_drift,
             setup::run_setup,
             setup::cancel_setup
         ])

@@ -32,7 +32,7 @@ fn io_error(path: &Path) -> impl Fn(io::Error) -> CommandError + '_ {
     move |error| CommandError::new("platform_error", format!("{}: {error}", path.display()))
 }
 
-fn read_profile(path: &Path) -> Result<Profile, CommandError> {
+pub(crate) fn read_profile(path: &Path) -> Result<Profile, CommandError> {
     let mut text = String::new();
     fs::File::open(path)
         .and_then(|file| file.take(MAX_PROFILE_BYTES + 1).read_to_string(&mut text))
@@ -56,7 +56,7 @@ fn info(id: String, profile: &Profile) -> BackupInfo {
 }
 
 // Only canonical UUIDs name snapshot files, so an id can never escape the backup directory.
-fn snapshot_path(dir: &Path, id: &str) -> Result<PathBuf, CommandError> {
+pub(crate) fn snapshot_path(dir: &Path, id: &str) -> Result<PathBuf, CommandError> {
     uuid::Uuid::parse_str(id)
         .ok()
         .filter(|parsed| parsed.to_string() == id)
@@ -100,7 +100,7 @@ fn remove(dir: &Path, id: &str) -> Result<(), CommandError> {
     })
 }
 
-fn backup_dir(app: &AppHandle) -> Result<PathBuf, CommandError> {
+pub(crate) fn backup_dir(app: &AppHandle) -> Result<PathBuf, CommandError> {
     app.path()
         .app_data_dir()
         .map(|dir| dir.join("backups"))
@@ -108,7 +108,10 @@ fn backup_dir(app: &AppHandle) -> Result<PathBuf, CommandError> {
 }
 
 impl<A: PlatformAdapter + 'static> AppState<A> {
-    fn prepare_restore(&self, plan: RestorePlan) -> Result<PreparedRestore, CommandError> {
+    pub(crate) fn prepare_restore(
+        &self,
+        plan: RestorePlan,
+    ) -> Result<PreparedRestore, CommandError> {
         let mut plans = self
             .pending_restores
             .lock()

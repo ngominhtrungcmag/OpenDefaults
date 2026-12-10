@@ -2281,6 +2281,7 @@ dependencies = [
 name = "opendefaults-desktop"
 version = "0.2.0"
 dependencies = [
+ "chrono",
  "opendefaults-core",
  "opendefaults-platform-linux",
  "opendefaults-platform-macos",

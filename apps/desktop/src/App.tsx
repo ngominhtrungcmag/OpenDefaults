@@ -2,6 +2,7 @@ import * as Dialog from '@radix-ui/react-dialog'
 import { useEffect, useRef, useState } from 'react'
 import { AppPickerDialog, type OpenPicker } from './components/AppPicker'
 import { AppShell } from './components/AppShell'
+import { GuardBanner } from './components/GuardBanner'
 import { StatusMessage } from './components/StatusMessage'
 import { Button } from './components/ui/button'
 import { DialogContent } from './components/ui/dialog'
@@ -86,6 +87,7 @@ export default function App() {
   }
   return <>
     <AppShell route={route} navigate={goTo} mainRef={main}>
+      <GuardBanner />
       {pendingChange && <StatusMessage
         status={verifying ? 'loading' : changeError ? 'error' : pendingChange.changeResult.outcome}
         title={verifying ? 'Verifying default…' : changeError ? 'Unable to verify the default' : undefined}
