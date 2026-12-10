@@ -173,7 +173,7 @@ describe('discovery', () => {
     const search = screen.getByRole('searchbox')
     await user.type(search, '.jpg')
     expect(screen.queryByText('.jpeg')).not.toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Code' }))
+    await user.click(screen.getByRole('tab', { name: 'Code' }))
     expect(screen.getByText('No matching file types')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Clear search' }))
     expect(search).toHaveFocus()
@@ -405,7 +405,7 @@ it('supports keyboard activation and restores focus after Escape cancels a plan'
   const user = userEvent.setup()
   render(<App />)
   const trigger = await screen.findByRole('button', { name: 'Default app for .jpg: Preview' })
-  screen.getByRole('button', { name: 'Archives' }).focus()
+  screen.getByRole('tab', { name: 'Archives' }).focus()
   await user.tab()
   expect(trigger).toHaveFocus()
   await user.keyboard('{Enter}')
@@ -575,5 +575,66 @@ describe('setup screen', () => {
     render(<App />)
     await user.click(await screen.findByRole('link', { name: 'Setup' }))
     expect(await screen.findByText('MacBook setup is only available on macOS')).toBeInTheDocument()
+  })
+})
+
+describe('filters and accessibility', () => {
+  const orphan: ObservedAssociation = { ...jpg, key: { ...jpg.key, value: 'xyz' }, native_type: 'public.xyz', handler: null }
+  const shaky: ObservedAssociation = { ...jpg, key: { ...jpg.key, value: 'abc' }, native_type: 'public.abc', confidence: 'Low' }
+
+  async function openFileTypes() {
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(await screen.findByRole('link', { name: 'File Types' }))
+    return user
+  }
+
+  it('filters by default status, combines with search and shows an empty state', async () => {
+    mockPlatform({ associations: [jpg, orphan, shaky] })
+    const user = await openFileTypes()
+    await screen.findByText('.xyz')
+    await user.click(screen.getByRole('tab', { name: 'No default' }))
+    expect(screen.getByText('.xyz')).toBeInTheDocument()
+    expect(screen.queryByText('.jpg')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('tab', { name: 'Has issues' }))
+    expect(screen.getByText('.abc')).toBeInTheDocument()
+    expect(screen.queryByText('.xyz')).not.toBeInTheDocument()
+    await user.type(screen.getByRole('searchbox'), 'zzz')
+    expect(screen.getByText('No matching file types')).toBeInTheDocument()
+  })
+
+  it('moves between tabs with arrow keys using a roving tabindex', async () => {
+    mockPlatform({ associations: [jpg, orphan] })
+    const user = await openFileTypes()
+    await screen.findByText('.xyz')
+    const tabs = within(screen.getByRole('tablist', { name: 'Association status' })).getAllByRole('tab')
+    tabs[0].focus()
+    await user.keyboard('{ArrowRight}')
+    expect(tabs[1]).toHaveFocus()
+    expect(tabs[1]).toHaveAttribute('aria-selected', 'true')
+    expect(tabs[0]).toHaveAttribute('tabindex', '-1')
+    await user.keyboard('{End}{ArrowRight}')
+    expect(tabs[0]).toHaveFocus()
+  })
+
+  it('moves focus between row pickers with ArrowDown/ArrowUp', async () => {
+    mockPlatform({ associations: [jpg, json] })
+    const user = await openFileTypes()
+    const first = await screen.findByRole('button', { name: 'Default app for .jpg: Preview' })
+    first.focus()
+    await user.keyboard('{ArrowDown}')
+    expect(screen.getByRole('button', { name: 'Default app for .json: Editor' })).toHaveFocus()
+    await user.keyboard('{ArrowUp}')
+    expect(first).toHaveFocus()
+  })
+
+  it('restores focus to the trigger when a labelled dialog closes', async () => {
+    mockPlatform()
+    const user = await openFileTypes()
+    const trigger = await screen.findByRole('button', { name: 'Default app for .jpg: Preview' })
+    await user.click(trigger)
+    expect(await screen.findByRole('dialog', { name: 'Choose an app for .jpg' })).toBeInTheDocument()
+    await user.keyboard('{Escape}')
+    await waitFor(() => expect(trigger).toHaveFocus())
   })
 })

@@ -1,7 +1,7 @@
 import { create } from 'zustand'
 import { commandError, tauri } from '../lib/tauri'
 import type {
-  ApplicationRef, AssociationKey, Category, ChangeResult, CommandError, DoctorReport,
+  ApplicationRef, AssociationFilter, AssociationKey, Category, ChangeResult, CommandError, DoctorReport,
   ObservedAssociation, PickerRequest, PlatformCapabilities, PreparedPlan, Route,
 } from '../types/opendefaults'
 
@@ -24,6 +24,7 @@ interface AppState {
   error: Partial<Record<DiscoveryKey, CommandError>>
   searchQuery: string
   categoryFilter: Category
+  associationFilter: AssociationFilter
   preparedPlan: PreparedPlan | null
   planLoading: boolean
   applying: boolean
@@ -35,6 +36,7 @@ interface AppState {
   refresh: (afterChange?: boolean) => Promise<void>
   setSearchQuery: (query: string) => void
   setCategoryFilter: (category: Category) => void
+  setAssociationFilter: (filter: AssociationFilter) => void
   preparePlan: (key: AssociationKey, appQuery: string) => Promise<void>
   applyPlan: () => Promise<void>
   verify: () => Promise<void>
@@ -81,13 +83,14 @@ export const useAppStore = create<AppState>((set, get) => {
 
   return {
     route: 'overview', capabilities: null, apps: [], associations: [], doctor: null,
-    lastRefreshed: null, loading: true, error: {}, searchQuery: '', categoryFilter: 'All',
+    lastRefreshed: null, loading: true, error: {}, searchQuery: '', categoryFilter: 'All', associationFilter: 'all',
     ...changeState, pendingChange: null,
     navigate: (route) => {
-      if (route !== get().route) set({ route, searchQuery: '', categoryFilter: 'All' })
+      if (route !== get().route) set({ route, searchQuery: '', categoryFilter: 'All', associationFilter: 'all' })
     },
     setSearchQuery: (searchQuery) => set({ searchQuery }),
     setCategoryFilter: (categoryFilter) => set({ categoryFilter }),
+    setAssociationFilter: (associationFilter) => set({ associationFilter }),
     refresh: (afterChange) => {
       if (discovery && !afterChange) return discovery
       const id = ++discoveryId

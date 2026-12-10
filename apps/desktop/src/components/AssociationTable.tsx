@@ -1,5 +1,5 @@
 import { File, Link2 } from 'lucide-react'
-import { useMemo } from 'react'
+import { useMemo, type KeyboardEvent } from 'react'
 import { associationLabel } from '../lib/presentation'
 import { useAppStore } from '../store/useAppStore'
 import type { AssociationKind } from '../types/opendefaults'
@@ -8,7 +8,7 @@ import { StatusMessage } from './StatusMessage'
 import { Button } from './ui/button'
 
 export function AssociationTable({ kind, openPicker }: { kind: Extract<AssociationKind, 'Extension' | 'Protocol'>; openPicker: OpenPicker }) {
-  const { associations, capabilities, error, loading, searchQuery, categoryFilter, refresh } = useAppStore()
+  const { associations, capabilities, error, loading, searchQuery, categoryFilter, associationFilter, refresh } = useAppStore()
   const protocol = kind === 'Protocol'
   const label = protocol ? 'protocols' : 'file types'
   const query = searchQuery.trim().toLowerCase()
@@ -21,13 +21,26 @@ export function AssociationTable({ kind, openPicker }: { kind: Extract<Associati
     }
     return counts
   }, [allRows])
-  const rows = allRows.filter((row) => (
+  // Issues: observed with less than High confidence, or the default app is no longer available.
+  const matchesStatus = (row: (typeof allRows)[number]) => associationFilter === 'all'
+    || (associationFilter === 'no-default' ? !row.handler : row.confidence !== 'High' || row.handler?.available === false)
+  const rows = allRows.filter((row) => matchesStatus(row) && (
     protocol || categoryFilter === 'All' || row.category?.toLowerCase() === categoryFilter.toLowerCase()
   ) && (!query || [associationLabel(row.key), row.description, row.native_type, row.handler?.name, row.handler?.native_id]
     .some((text) => text?.toLowerCase().includes(query))))
   const capability = error.capabilities ? undefined
     : protocol ? capabilities?.protocol_handlers : capabilities?.file_associations
   const Icon = protocol ? Link2 : File
+
+  // Up/Down move focus between the pickers of adjacent rows.
+  function moveRow(event: KeyboardEvent<HTMLTableSectionElement>) {
+    const step = event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0
+    const row = (event.target as HTMLElement).closest('tr')
+    const target = step && (step > 0 ? row?.nextElementSibling : row?.previousElementSibling)?.querySelector<HTMLElement>('button')
+    if (!target) return
+    event.preventDefault()
+    target.focus()
+  }
 
   if (!allRows.length && loading) return <StatusMessage status="loading" title={`Loading ${label}…`} />
   if (error.associations) return <StatusMessage status="error" title={`Unable to load ${label}`} detail={error.associations.message}>
@@ -44,7 +57,7 @@ export function AssociationTable({ kind, openPicker }: { kind: Extract<Associati
         <th scope="col" className="w-28 max-sm:!hidden">Category</th>
         <th scope="col">Default app</th>
       </tr></thead>
-      <tbody>{rows.map((row) => {
+      <tbody onKeyDown={moveRow}>{rows.map((row) => {
         const shared = row.native_type && (nativeCounts.get(row.native_type) ?? 0) > 1
         const details = [...new Set([row.description, row.native_type].filter(Boolean))].join(' · ')
         return <tr key={JSON.stringify(row.key)}>
