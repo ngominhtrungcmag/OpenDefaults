@@ -36,3 +36,15 @@ opendefaults backup restore snap.json --yes     # plan, apply each key independe
 - Restore resolves native ID first, then portable alias, by exact identity against installed apps (never installs). Per key status: `Ready`, `AlreadySet`, `MissingApp`, `Conflict` (ambiguous alias), `Error`; apply adds the normal `ChangeResult` (Windows stays `PendingUser`/guided, never reported as success).
 - Drift: `opendefaults check snap.json` (read-only) reports per key `Unchanged`, `Changed{expected,actual}`, `MissingDefault` or `AppUnavailable`; `opendefaults check --broken` lists current defaults whose handler is reported unavailable or is absent from that key's compatible applications (the global app list is incomplete, so it is never used to flag a handler; a separate mode, so `doctor` JSON stays unchanged). Drift checks the current handler first, then per-key candidates, falling back to the app list only if per-key lookup fails. Both support `--json`; exit 0 clean, 5 drift/broken found, usual codes for errors.
 - Exit codes: 0 all ok, 3 partial, 1 nothing succeeded. Applying needs `--yes` or an interactive confirmation. YAML/TOML, `profile apply <name>` and desired-profile authoring remain planned.
+
+## History and undo
+
+Applied changes from `set`, restore/import and the desktop app are appended to a JSON Lines history (version 1, newest 1000 kept, home paths redacted, corrupt lines skipped). Recording never fails a change.
+
+```bash
+opendefaults history --limit 20 [--json]
+opendefaults undo <entry-id> --dry-run
+opendefaults undo <entry-id> --yes
+```
+
+`undo` builds a normal change plan back to the entry's previous default and uses the same confirmation rules as `set`; it fails clearly when the previous app is not installed. `--history-file FILE` overrides the default location (`~/Library/Application Support/OpenDefaults`, `$XDG_DATA_HOME/OpenDefaults` or `%APPDATA%\OpenDefaults`).

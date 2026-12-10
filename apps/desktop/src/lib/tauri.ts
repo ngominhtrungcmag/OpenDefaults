@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
-import type { ApplicationRef, BackupInfo, PreparedRestore, RestorePlan, AssociationKey, ChangeResult, CommandError, DoctorReport, ObservedAssociation, PlatformCapabilities, PreparedPlan } from '../types/opendefaults'
+import type { ApplicationRef, BackupInfo, HistoryEntry, PreparedRestore, RestorePlan, AssociationKey, ChangeResult, CommandError, DoctorReport, ObservedAssociation, PlatformCapabilities, PreparedPlan } from '../types/opendefaults'
 export function commandError(error: unknown): CommandError { if (error && typeof error === 'object' && 'code' in error && 'message' in error) return { code: String(error.code), message: String(error.message) }; return { code: 'platform_error', message: error instanceof Error ? error.message : 'The desktop command failed.' } }
 function ensureRuntime() { if (!(window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) throw { code: 'unavailable', message: 'Open the OpenDefaults desktop app to read your operating system settings.' } satisfies CommandError }
 async function call<T>(command: string, args?: Record<string, unknown>): Promise<T> { try { ensureRuntime(); return await invoke<T>(command, args) } catch (error) { throw commandError(error) } }
@@ -23,5 +23,7 @@ export const tauri = {
   planRestoreFile: (path: string) => call<PreparedRestore>('plan_restore_file', { path }),
   applyRestore: (planId: string) => call<RestorePlan>('apply_restore', { planId }),
   exportProfile: (path: string) => call<number>('export_profile', { path }),
+  listHistory: () => call<HistoryEntry[]>('list_history'),
+  planUndo: (id: string) => call<PreparedPlan>('plan_undo', { id }),
   getDoctor: () => call<DoctorReport>('get_doctor'),
 }
