@@ -9,6 +9,7 @@ use opendefaults_core::{
     CoreError, DoctorReport, ObservedAssociation, OpenDefaultsService, PlatformAdapter, Profile,
     RestoreItem, RestorePlan, RestoreStatus,
 };
+use opendefaults_core::{BrokenHandler, DriftItem, DriftStatus};
 #[cfg(target_os = "linux")]
 use opendefaults_platform_linux::LinuxAdapter as NativeAdapter;
 #[cfg(target_os = "macos")]
@@ -25,6 +26,8 @@ pub enum ExitCode {
     InvalidInput = 2,
     Partial = 3,
     Unsupported = 4,
+    /// `check` found drift or broken handlers.
+    Drift = 5,
 }
 
 impl From<&CoreError> for ExitCode {
@@ -86,6 +89,13 @@ enum Command {
     },
     /// Inspect platform capabilities and discovery health.
     Doctor,
+    /// Report drift from a JSON profile, or with --broken list defaults whose app is gone. Exit 5 if any found.
+    Check {
+        #[arg(required_unless_present = "broken", conflicts_with = "broken")]
+        file: Option<String>,
+        #[arg(long)]
+        broken: bool,
+    },
     /// Create or restore a snapshot of current defaults (JSON).
     #[command(subcommand)]
     Backup(BackupCommand),
@@ -324,6 +334,25 @@ fn execute<B: BufRead>(
             let report = service.doctor()?;
             render(out, json, &report, |out| print_doctor(out, &report))?;
         }
+        Command::Check { broken: true, .. } => {
+            let found = service.find_broken_handlers()?;
+            render(out, json, &found, |out| print_broken(out, &found))?;
+            return Ok(if found.is_empty() {
+                ExitCode::Success
+            } else {
+                ExitCode::Drift
+            });
+        }
+        Command::Check { file, .. } => {
+            let items = service.check_drift(&read_profile(&file.unwrap_or_default())?)?;
+            render(out, json, &items, |out| print_drift(out, &items))?;
+            let clean = items.iter().all(|i| i.status == DriftStatus::Unchanged);
+            return Ok(if clean {
+                ExitCode::Success
+            } else {
+                ExitCode::Drift
+            });
+        }
         Command::Backup(BackupCommand::Create { output }) | Command::Export { output } => {
             let text = service.capture_profile(&output.name)?.to_json()?;
             match output.output {
@@ -345,6 +374,50 @@ fn execute<B: BufRead>(
     Ok(ExitCode::Success)
 }
 
+fn read_profile(path: &str) -> Result<Profile, CoreError> {
+    const MAX_PROFILE_BYTES: u64 = 8 << 20;
+    let io_error = |error: io::Error| CoreError::PlatformError(format!("{path}: {error}"));
+    let file = std::fs::File::open(path).map_err(io_error)?;
+    let mut text = String::new();
+    io::Read::read_to_string(&mut io::Read::take(file, MAX_PROFILE_BYTES + 1), &mut text)
+        .map_err(io_error)?;
+    if text.len() as u64 > MAX_PROFILE_BYTES {
+        return Err(CoreError::InvalidInput("profile file is too large".into()));
+    }
+    Profile::parse(&text)
+}
+
+fn print_drift(out: &mut dyn Write, items: &[DriftItem]) -> io::Result<()> {
+    for DriftItem { key, status } in items {
+        write!(out, "{}\t", display_key(key))?;
+        match status {
+            DriftStatus::Changed { expected, actual } => writeln!(
+                out,
+                "Changed\texpected {}\tactual {}",
+                expected.name, actual.name
+            )?,
+            other => writeln!(out, "{other:?}")?,
+        }
+    }
+    Ok(())
+}
+
+fn print_broken(out: &mut dyn Write, found: &[BrokenHandler]) -> io::Result<()> {
+    if found.is_empty() {
+        return writeln!(out, "No broken handlers");
+    }
+    for b in found {
+        writeln!(
+            out,
+            "{}\t{}\t{:?}",
+            display_key(&b.key),
+            b.handler.name,
+            b.reason
+        )?;
+    }
+    Ok(())
+}
+
 fn restore_profile(
     service: &OpenDefaultsService<impl PlatformAdapter>,
     args: RestoreArgs,
@@ -353,16 +426,7 @@ fn restore_profile(
     err: &mut dyn Write,
     terminal_input: Option<impl BufRead>,
 ) -> Result<ExitCode, CoreError> {
-    const MAX_PROFILE_BYTES: u64 = 8 << 20;
-    let io_error = |error: io::Error| CoreError::PlatformError(format!("{}: {error}", args.file));
-    let file = std::fs::File::open(&args.file).map_err(io_error)?;
-    let mut text = String::new();
-    io::Read::read_to_string(&mut io::Read::take(file, MAX_PROFILE_BYTES + 1), &mut text)
-        .map_err(io_error)?;
-    if text.len() as u64 > MAX_PROFILE_BYTES {
-        return Err(CoreError::InvalidInput("profile file is too large".into()));
-    }
-    let mut plan = service.plan_restore(&Profile::parse(&text)?)?;
+    let mut plan = service.plan_restore(&read_profile(&args.file)?)?;
     let applicable = plan.items.iter().any(|i| i.status == RestoreStatus::Ready);
     if !args.dry_run && applicable {
         if !args.yes {
@@ -628,6 +692,47 @@ mod tests {
             affected_keys.iter().map(|key| (*key).into()).collect(),
             vec!["Review all affected extensions".into()],
         )
+    }
+
+    #[test]
+    fn check_reports_drift_and_exit_code() {
+        let dir = std::env::temp_dir().join(format!("od-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.json");
+        let _ = std::fs::remove_file(&path);
+        let p = path.to_str().unwrap();
+        assert_eq!(
+            command(&["backup", "create", "--output", p]).0,
+            ExitCode::Success
+        );
+        assert_eq!(command(&["check", p]).0, ExitCode::Success);
+        let (code, out, _) = command_with(
+            || MockPlatformAdapter::new().with_app(app("vscode", "Visual Studio Code")),
+            &["--json", "check", p],
+        );
+        assert_eq!(code, ExitCode::Drift);
+        assert_eq!(json(&out)[0]["status"], "MissingDefault");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn check_broken_lists_unavailable_handlers() {
+        assert_eq!(command(&["check", "--broken"]).0, ExitCode::Success);
+        let (code, out, _) = command_with(
+            || {
+                let gone = ApplicationRef {
+                    available: false,
+                    ..app("gone", "Gone")
+                };
+                MockPlatformAdapter::new().with_association(MockPlatformAdapter::association(
+                    AssociationKey::extension("md"),
+                    Some(gone),
+                ))
+            },
+            &["--json", "check", "--broken"],
+        );
+        assert_eq!(code, ExitCode::Drift);
+        assert_eq!(json(&out)[0]["reason"], "Unavailable");
     }
 
     #[test]

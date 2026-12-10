@@ -33,4 +33,4 @@ Workspace, frontend and exact cross-target commands are in [Development and test
 
 ## Remaining work
 
-The [v0.3 roadmap exit criteria](ROADMAP.md) remain pending on the native and interactive rows above. v0.4 core + CLI snapshot backup/restore and JSON profile export/import are implemented and tested only against `MockPlatformAdapter` (see [CLI profiles](CLI-PROFILES.md)); no native restore run, YAML/TOML, desktop UI or migration yet. History, Default Guard, tray, installer and deployment work, and optional MCP remain planned. MIT remains proposed pending owner confirmation.
+The [v0.3 roadmap exit criteria](ROADMAP.md) remain pending on the native and interactive rows above. v0.4 core + CLI snapshot backup/restore and JSON profile export/import are implemented and tested only against `MockPlatformAdapter` (see [CLI profiles](CLI-PROFILES.md)); read-only drift (`check <profile>`) and broken-handler (`check --broken`) detection, likewise mock-only; no native restore run, YAML/TOML, desktop UI or migration yet. History, Default Guard, tray, installer and deployment work, and optional MCP remain planned. MIT remains proposed pending owner confirmation.
