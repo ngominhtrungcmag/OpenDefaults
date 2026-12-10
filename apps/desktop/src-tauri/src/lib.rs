@@ -315,6 +315,7 @@ async fn get_doctor(
 
 pub fn run() -> tauri::Result<()> {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(AppState::new(NativeAdapter::new()))
         .invoke_handler(tauri::generate_handler![
             get_capabilities,

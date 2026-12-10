@@ -13,6 +13,7 @@ opendefaults-core = { path = "../../../crates/core" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2.8.4"
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
