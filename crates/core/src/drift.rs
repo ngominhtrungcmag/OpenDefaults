@@ -28,7 +28,7 @@ pub struct DriftItem {
 pub enum BrokenReason {
     /// The platform reports the handler as unavailable.
     Unavailable,
-    /// The handler's native ID matches no installed application.
+    /// The handler is absent from the key's compatible applications.
     NotInstalled,
 }
 
@@ -51,27 +51,37 @@ impl<A: PlatformAdapter> OpenDefaultsService<A> {
     /// Read-only: compare every profile entry with the current default for its key.
     pub fn check_drift(&self, profile: &Profile) -> Result<Vec<DriftItem>, CoreError> {
         profile.validate()?;
-        let apps = self.adapter.list_apps()?;
         let observed = self.adapter.list_associations()?;
+        // The global inventory misses handlers, so it is only a fallback for per-key candidates.
+        let inventory = std::cell::OnceCell::new();
         Ok(profile
             .entries
             .iter()
             .map(|entry| {
                 let expected = &entry.application;
-                let status = if !apps.iter().any(|a| a.available && same_app(a, expected)) {
-                    DriftStatus::AppUnavailable
-                } else {
-                    let handler = observed
+                let handler = observed
+                    .iter()
+                    .find(|o| o.key == entry.key)
+                    .and_then(|o| o.handler.as_ref());
+                let status = match handler {
+                    Some(app) if same_app(app, expected) => DriftStatus::Unchanged,
+                    _ => {
+                        let installed = match self.adapter.compatible_apps(&entry.key) {
+                            Ok(apps) => apps,
+                            Err(_) => inventory
+                                .get_or_init(|| self.adapter.list_apps().unwrap_or_default())
+                                .clone(),
+                        }
                         .iter()
-                        .find(|o| o.key == entry.key)
-                        .and_then(|o| o.handler.as_ref());
-                    match handler {
-                        None => DriftStatus::MissingDefault,
-                        Some(app) if same_app(app, expected) => DriftStatus::Unchanged,
-                        Some(app) => DriftStatus::Changed {
-                            expected: expected.clone(),
-                            actual: Box::new(app.clone()),
-                        },
+                        .any(|a| a.available && same_app(a, expected));
+                        match handler {
+                            _ if !installed => DriftStatus::AppUnavailable,
+                            None => DriftStatus::MissingDefault,
+                            Some(app) => DriftStatus::Changed {
+                                expected: expected.clone(),
+                                actual: Box::new(app.clone()),
+                            },
+                        }
                     }
                 };
                 DriftItem {
@@ -82,10 +92,9 @@ impl<A: PlatformAdapter> OpenDefaultsService<A> {
             .collect())
     }
 
-    /// Read-only: current defaults whose handler is unavailable or no longer installed.
-    /// Limit: relies on `list_apps`; an adapter that cannot enumerate every handler yields false positives.
+    /// Read-only: current defaults the platform reports unavailable, or absent from their key's candidates.
+    /// `NotInstalled` is skipped when per-key lookup fails; the global app list is too incomplete to judge.
     pub fn find_broken_handlers(&self) -> Result<Vec<BrokenHandler>, CoreError> {
-        let apps = self.adapter.list_apps()?;
         Ok(self
             .adapter
             .list_associations()?
@@ -94,10 +103,11 @@ impl<A: PlatformAdapter> OpenDefaultsService<A> {
                 let handler = o.handler?;
                 let reason = if !handler.available {
                     BrokenReason::Unavailable
-                } else if !apps
-                    .iter()
-                    .any(|a| a.native_id.eq_ignore_ascii_case(&handler.native_id))
-                {
+                } else if self.adapter.compatible_apps(&o.key).is_ok_and(|apps| {
+                    !apps
+                        .iter()
+                        .any(|a| a.native_id.eq_ignore_ascii_case(&handler.native_id))
+                }) {
                     BrokenReason::NotInstalled
                 } else {
                     return None;
@@ -111,7 +121,6 @@ impl<A: PlatformAdapter> OpenDefaultsService<A> {
             .collect())
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,5 +213,82 @@ mod tests {
                 ("c", BrokenReason::NotInstalled)
             ]
         );
+    }
+
+    #[test]
+    fn handler_missing_from_inventory_is_still_unchanged() {
+        // Per-key candidates (compatible_apps) are the source of truth, not list_apps.
+        struct NoInventory(MockPlatformAdapter);
+        impl PlatformAdapter for NoInventory {
+            fn platform(&self) -> PlatformKind {
+                self.0.platform()
+            }
+            fn capabilities(&self) -> Result<crate::PlatformCapabilities, CoreError> {
+                self.0.capabilities()
+            }
+            fn list_apps(&self) -> Result<Vec<ApplicationRef>, CoreError> {
+                Ok(vec![])
+            }
+            fn list_associations(&self) -> Result<Vec<crate::ObservedAssociation>, CoreError> {
+                self.0.list_associations()
+            }
+            fn get_default(
+                &self,
+                k: &AssociationKey,
+            ) -> Result<crate::ObservedAssociation, CoreError> {
+                self.0.get_default(k)
+            }
+            fn compatible_apps(
+                &self,
+                k: &AssociationKey,
+            ) -> Result<Vec<ApplicationRef>, CoreError> {
+                self.0.compatible_apps(k)
+            }
+            fn plan_change(
+                &self,
+                k: &AssociationKey,
+                a: &ApplicationRef,
+            ) -> Result<crate::ChangePlan, CoreError> {
+                self.0.plan_change(k, a)
+            }
+            fn apply_change(
+                &self,
+                p: &crate::ChangePlan,
+            ) -> Result<crate::ChangeResult, CoreError> {
+                self.0.apply_change(p)
+            }
+            fn verify(
+                &self,
+                k: &AssociationKey,
+                a: &ApplicationRef,
+            ) -> Result<crate::ChangeResult, CoreError> {
+                self.0.verify(k, a)
+            }
+            fn open_system_settings(
+                &self,
+                k: Option<&AssociationKey>,
+            ) -> Result<crate::ChangeResult, CoreError> {
+                self.0.open_system_settings(k)
+            }
+        }
+        let inner = MockPlatformAdapter::new()
+            .with_app(app("code", None, true))
+            .with_association(assoc("md", Some(app("code", None, true))))
+            .with_association(assoc("rs", Some(app("vim", None, true))));
+        let service = OpenDefaultsService::new(NoInventory(inner));
+        let items = service
+            .check_drift(&profile(vec![
+                entry("md", "code", None),
+                entry("rs", "code", None),
+            ]))
+            .unwrap();
+        assert_eq!(items[0].status, DriftStatus::Unchanged);
+        assert!(matches!(items[1].status, DriftStatus::Changed { .. }));
+        // Handler absent from list_apps but present in candidates is not broken.
+        assert!(service
+            .find_broken_handlers()
+            .unwrap()
+            .iter()
+            .all(|b| b.key.value != "md"));
     }
 }
