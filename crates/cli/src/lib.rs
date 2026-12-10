@@ -6,8 +6,10 @@ use std::{
 use clap::{Parser, Subcommand};
 use opendefaults_core::{
     ApplicationRef, AssociationKey, AssociationKind, CapabilityLevel, ChangeOutcome, ChangePlan,
-    CoreError, DoctorReport, ObservedAssociation, OpenDefaultsService, PlatformAdapter,
+    CoreError, DoctorReport, ObservedAssociation, OpenDefaultsService, PlatformAdapter, Profile,
+    RestoreItem, RestorePlan, RestoreStatus,
 };
+use opendefaults_core::{BrokenHandler, DriftItem, DriftStatus};
 #[cfg(target_os = "linux")]
 use opendefaults_platform_linux::LinuxAdapter as NativeAdapter;
 #[cfg(target_os = "macos")]
@@ -24,6 +26,8 @@ pub enum ExitCode {
     InvalidInput = 2,
     Partial = 3,
     Unsupported = 4,
+    /// `check` found drift or broken handlers.
+    Drift = 5,
 }
 
 impl From<&CoreError> for ExitCode {
@@ -85,6 +89,59 @@ enum Command {
     },
     /// Inspect platform capabilities and discovery health.
     Doctor,
+    /// Report drift from a JSON profile, or with --broken list defaults whose app is gone. Exit 5 if any found.
+    Check {
+        #[arg(required_unless_present = "broken", conflicts_with = "broken")]
+        file: Option<String>,
+        #[arg(long)]
+        broken: bool,
+    },
+    /// Create or restore a snapshot of current defaults (JSON).
+    #[command(subcommand)]
+    Backup(BackupCommand),
+    /// Export current defaults as a JSON profile (same format as backup).
+    Export {
+        #[command(flatten)]
+        output: OutputArg,
+    },
+    /// Apply a JSON profile; preview with --dry-run (same as backup restore).
+    Import {
+        #[command(flatten)]
+        restore: RestoreArgs,
+    },
+}
+
+#[derive(Subcommand)]
+enum BackupCommand {
+    /// Write a snapshot of current defaults.
+    Create {
+        #[command(flatten)]
+        output: OutputArg,
+    },
+    /// Restore defaults from a snapshot.
+    Restore {
+        #[command(flatten)]
+        restore: RestoreArgs,
+    },
+}
+
+#[derive(clap::Args)]
+struct OutputArg {
+    /// Write to FILE instead of stdout (an existing file is not overwritten).
+    #[arg(long, value_name = "FILE")]
+    output: Option<String>,
+    #[arg(long, default_value = "OpenDefaults snapshot")]
+    name: String,
+}
+
+#[derive(clap::Args)]
+struct RestoreArgs {
+    file: String,
+    #[arg(long)]
+    dry_run: bool,
+    /// Confirm applying the whole profile without prompting.
+    #[arg(long)]
+    yes: bool,
 }
 
 #[derive(Subcommand)]
@@ -277,8 +334,151 @@ fn execute<B: BufRead>(
             let report = service.doctor()?;
             render(out, json, &report, |out| print_doctor(out, &report))?;
         }
+        Command::Check { broken: true, .. } => {
+            let found = service.find_broken_handlers()?;
+            render(out, json, &found, |out| print_broken(out, &found))?;
+            return Ok(if found.is_empty() {
+                ExitCode::Success
+            } else {
+                ExitCode::Drift
+            });
+        }
+        Command::Check { file, .. } => {
+            let items = service.check_drift(&read_profile(&file.unwrap_or_default())?)?;
+            render(out, json, &items, |out| print_drift(out, &items))?;
+            let clean = items.iter().all(|i| i.status == DriftStatus::Unchanged);
+            return Ok(if clean {
+                ExitCode::Success
+            } else {
+                ExitCode::Drift
+            });
+        }
+        Command::Backup(BackupCommand::Create { output }) | Command::Export { output } => {
+            let text = service.capture_profile(&output.name)?.to_json()?;
+            match output.output {
+                // create_new: never clobber an existing file.
+                Some(path) => std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .and_then(|mut file| writeln!(file, "{text}"))
+                    .map_err(|error| CoreError::PlatformError(format!("{path}: {error}")))?,
+                None => writeln!(out, "{text}")
+                    .map_err(|error| CoreError::PlatformError(error.to_string()))?,
+            }
+        }
+        Command::Backup(BackupCommand::Restore { restore }) | Command::Import { restore } => {
+            return restore_profile(service, restore, json, out, err, terminal_input());
+        }
     }
     Ok(ExitCode::Success)
+}
+
+fn read_profile(path: &str) -> Result<Profile, CoreError> {
+    const MAX_PROFILE_BYTES: u64 = 8 << 20;
+    let io_error = |error: io::Error| CoreError::PlatformError(format!("{path}: {error}"));
+    let file = std::fs::File::open(path).map_err(io_error)?;
+    let mut text = String::new();
+    io::Read::read_to_string(&mut io::Read::take(file, MAX_PROFILE_BYTES + 1), &mut text)
+        .map_err(io_error)?;
+    if text.len() as u64 > MAX_PROFILE_BYTES {
+        return Err(CoreError::InvalidInput("profile file is too large".into()));
+    }
+    Profile::parse(&text)
+}
+
+fn print_drift(out: &mut dyn Write, items: &[DriftItem]) -> io::Result<()> {
+    for DriftItem { key, status } in items {
+        write!(out, "{}\t", display_key(key))?;
+        match status {
+            DriftStatus::Changed { expected, actual } => writeln!(
+                out,
+                "Changed\texpected {}\tactual {}",
+                expected.name, actual.name
+            )?,
+            other => writeln!(out, "{other:?}")?,
+        }
+    }
+    Ok(())
+}
+
+fn print_broken(out: &mut dyn Write, found: &[BrokenHandler]) -> io::Result<()> {
+    if found.is_empty() {
+        return writeln!(out, "No broken handlers");
+    }
+    for b in found {
+        writeln!(
+            out,
+            "{}\t{}\t{:?}",
+            display_key(&b.key),
+            b.handler.name,
+            b.reason
+        )?;
+    }
+    Ok(())
+}
+
+fn restore_profile(
+    service: &OpenDefaultsService<impl PlatformAdapter>,
+    args: RestoreArgs,
+    json: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    terminal_input: Option<impl BufRead>,
+) -> Result<ExitCode, CoreError> {
+    let mut plan = service.plan_restore(&read_profile(&args.file)?)?;
+    let applicable = plan.items.iter().any(|i| i.status == RestoreStatus::Ready);
+    if !args.dry_run && applicable {
+        if !args.yes {
+            let Some(mut input) = terminal_input else {
+                render(out, json, &plan, |out| print_restore(out, &plan, "Preview"))?;
+                return Err(CoreError::InvalidInput(
+                    "Restore changes multiple keys; re-run with --yes after reviewing --dry-run"
+                        .into(),
+                ));
+            };
+            render(err, false, &plan, |err| {
+                print_restore(err, &plan, "Preview")
+            })?;
+            ask_confirmation(out, err, &mut input)?;
+        }
+        plan = service.apply_restore(&plan);
+    }
+    let heading = if args.dry_run { "Dry run" } else { "Restore" };
+    render(out, json, &plan, |out| print_restore(out, &plan, heading))?;
+    let ok = plan.items.iter().filter(|item| item.is_ok()).count();
+    Ok(if ok == plan.items.len() {
+        ExitCode::Success
+    } else if ok == 0 {
+        ExitCode::Failed
+    } else {
+        ExitCode::Partial
+    })
+}
+
+fn print_restore(out: &mut dyn Write, plan: &RestorePlan, heading: &str) -> io::Result<()> {
+    writeln!(out, "{heading} for profile {:?}", plan.profile_name)?;
+    for RestoreItem {
+        key,
+        status,
+        plan: change,
+        result,
+        message,
+    } in &plan.items
+    {
+        write!(out, "{}\t{status:?}", display_key(key))?;
+        if let Some(change) = change {
+            write!(out, "\t{}", change.desired_handler.name)?;
+        }
+        if let Some(result) = result {
+            write!(out, "\t{:?}", result.outcome)?;
+        }
+        for note in message.iter().chain(result.iter().flat_map(|r| &r.error)) {
+            write!(out, " — {note}")?;
+        }
+        writeln!(out)?;
+    }
+    Ok(())
 }
 
 fn confirm_change(
@@ -298,6 +498,14 @@ fn confirm_change(
             "Change affects multiple keys or requires guided confirmation; re-run with --yes after reviewing --dry-run".into(),
         ));
     };
+    ask_confirmation(out, err, &mut input)
+}
+
+fn ask_confirmation(
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    input: &mut impl BufRead,
+) -> Result<(), CoreError> {
     let mut answer = String::new();
     out.flush()
         .and_then(|()| write!(err, "Proceed with this change? [y/N] "))
@@ -484,6 +692,47 @@ mod tests {
             affected_keys.iter().map(|key| (*key).into()).collect(),
             vec!["Review all affected extensions".into()],
         )
+    }
+
+    #[test]
+    fn check_reports_drift_and_exit_code() {
+        let dir = std::env::temp_dir().join(format!("od-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.json");
+        let _ = std::fs::remove_file(&path);
+        let p = path.to_str().unwrap();
+        assert_eq!(
+            command(&["backup", "create", "--output", p]).0,
+            ExitCode::Success
+        );
+        assert_eq!(command(&["check", p]).0, ExitCode::Success);
+        let (code, out, _) = command_with(
+            || MockPlatformAdapter::new().with_app(app("vscode", "Visual Studio Code")),
+            &["--json", "check", p],
+        );
+        assert_eq!(code, ExitCode::Drift);
+        assert_eq!(json(&out)[0]["status"], "MissingDefault");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn check_broken_lists_unavailable_handlers() {
+        assert_eq!(command(&["check", "--broken"]).0, ExitCode::Success);
+        let (code, out, _) = command_with(
+            || {
+                let gone = ApplicationRef {
+                    available: false,
+                    ..app("gone", "Gone")
+                };
+                MockPlatformAdapter::new().with_association(MockPlatformAdapter::association(
+                    AssociationKey::extension("md"),
+                    Some(gone),
+                ))
+            },
+            &["--json", "check", "--broken"],
+        );
+        assert_eq!(code, ExitCode::Drift);
+        assert_eq!(json(&out)[0]["reason"], "Unavailable");
     }
 
     #[test]
@@ -754,5 +1003,33 @@ mod tests {
         assert_eq!(report.os_version, "fixture");
         assert!(report.capabilities.discovery);
         assert!(err.is_empty());
+    }
+
+    #[test]
+    fn backup_round_trips_and_restore_dry_run_is_read_only() {
+        let path = std::env::temp_dir().join(format!("od-backup-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let path_str = path.to_str().unwrap();
+        let (code, _, _) = command(&["backup", "create", "--output", path_str]);
+        assert_eq!(code, ExitCode::Success);
+        let (code, _, err) = command(&["backup", "create", "--output", path_str]);
+        assert_eq!(code, ExitCode::Failed, "must not overwrite: {err}");
+
+        let (code, out, _) = command(&["--json", "backup", "restore", path_str, "--dry-run"]);
+        assert_eq!(code, ExitCode::Success, "{out}");
+        assert!(out.contains("\"AlreadySet\""));
+
+        // Same profile against a machine without the app: reported, exit is partial/failed.
+        let (code, out, _) =
+            command_with(MockPlatformAdapter::new, &["import", path_str, "--dry-run"]);
+        assert_eq!(code, ExitCode::Failed);
+        assert!(out.contains("MissingApp"), "{out}");
+        let (code, _, err) = command_with(MockPlatformAdapter::new, &["import", path_str]);
+        assert_eq!(
+            code,
+            ExitCode::Failed,
+            "nothing applicable needs no confirmation: {err}"
+        );
+        std::fs::remove_file(path).unwrap();
     }
 }

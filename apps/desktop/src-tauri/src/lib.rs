@@ -7,8 +7,9 @@ use std::{
 use opendefaults_core::{
     ApplicationRef, AssociationKey, ChangeOutcome, ChangePlan, ChangeResult, CoreError,
     DoctorReport, ObservedAssociation, OpenDefaultsService, PlatformAdapter, PlatformCapabilities,
-    PlatformKind,
+    PlatformKind, RestorePlan,
 };
+mod backups;
 mod setup;
 
 use serde::Serialize;
@@ -67,6 +68,7 @@ struct AppState<A: PlatformAdapter> {
     platform: PlatformKind,
     service: Arc<OpenDefaultsService<A>>,
     pending_plans: Arc<Mutex<HashMap<String, PreparedEntry>>>,
+    pending_restores: Arc<Mutex<HashMap<String, (RestorePlan, Instant)>>>,
 }
 
 impl<A: PlatformAdapter + 'static> AppState<A> {
@@ -75,6 +77,7 @@ impl<A: PlatformAdapter + 'static> AppState<A> {
             platform: adapter.platform(),
             service: Arc::new(OpenDefaultsService::new(adapter)),
             pending_plans: Arc::new(Mutex::new(HashMap::new())),
+            pending_restores: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -93,6 +96,7 @@ impl<A: PlatformAdapter + 'static> AppState<A> {
             platform: self.platform.clone(),
             service: Arc::clone(&self.service),
             pending_plans: Arc::clone(&self.pending_plans),
+            pending_restores: Arc::clone(&self.pending_restores),
         };
         tauri::async_runtime::spawn_blocking(move || operation(state))
             .await
@@ -331,6 +335,13 @@ pub fn run() -> tauri::Result<()> {
             verify_change,
             open_system_settings,
             get_doctor,
+            backups::list_backups,
+            backups::create_backup,
+            backups::delete_backup,
+            backups::plan_restore_backup,
+            backups::plan_restore_file,
+            backups::apply_restore,
+            backups::export_profile,
             setup::run_setup,
             setup::cancel_setup
         ])

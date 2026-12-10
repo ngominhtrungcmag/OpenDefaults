@@ -29,6 +29,10 @@ cargo test --locked -p opendefaults-desktop
 
 Start the native desktop app with `pnpm --dir apps/desktop tauri dev`. Record browser checks with fixture IPC separately from native WebView checks. See the [verification matrix](STATUS.md#verification) for results and pending coverage.
 
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on pushes to `main` and on pull requests. The Rust job runs `cargo fmt --check`, Clippy with `-D warnings` and `cargo test --workspace` on macOS, Ubuntu and Windows. The frontend job runs install, lint, typecheck, test and build for `apps/desktop` on Ubuntu. CI does not run the native acceptance checks below, the cross-target Clippy checks or a Tauri bundle build.
+
 ## CLI read-only checks
 
 ```bash
