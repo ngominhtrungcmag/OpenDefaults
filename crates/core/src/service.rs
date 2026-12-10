@@ -9,7 +9,7 @@ use crate::{
 };
 
 pub struct OpenDefaultsService<A: PlatformAdapter> {
-    adapter: A,
+    pub(crate) adapter: A,
     mutation_lock: Mutex<()>,
 }
 

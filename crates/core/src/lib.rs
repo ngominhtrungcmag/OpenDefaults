@@ -1,5 +1,6 @@
 pub mod adapter;
 pub mod catalog;
+pub mod drift;
 pub mod error;
 pub mod models;
 pub mod profile;
@@ -11,6 +12,7 @@ pub mod mock;
 
 pub use adapter::PlatformAdapter;
 pub use catalog::{infer_portable_alias, resolve_app_query, well_known_types, WellKnownType};
+pub use drift::*;
 pub use error::CoreError;
 pub use models::*;
 pub use profile::*;
