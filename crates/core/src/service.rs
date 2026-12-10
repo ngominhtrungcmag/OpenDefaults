@@ -4,8 +4,8 @@ use crate::redact::redact_diagnostic;
 use crate::{
     infer_portable_alias, resolve_app_query, ApplicationRef, AssociationKey, AssociationKind,
     CapabilityLevel, ChangeOutcome, ChangePlan, ChangeResult, CoreError, DoctorReport,
-    ObservedAssociation, PlatformAdapter, PlatformCapabilities, PlatformKind, Profile,
-    ProfileEntry, RestoreItem, RestorePlan, RestoreStatus, PROFILE_VERSION,
+    HistoryEntry, ObservedAssociation, PlatformAdapter, PlatformCapabilities, PlatformKind,
+    Profile, ProfileEntry, RestoreItem, RestorePlan, RestoreStatus, PROFILE_VERSION,
 };
 
 pub struct OpenDefaultsService<A: PlatformAdapter> {
@@ -321,6 +321,32 @@ impl<A: PlatformAdapter> OpenDefaultsService<A> {
         report
     }
 
+    /// Read-only: a normal change plan back to the entry's `before` handler; nothing is applied.
+    pub fn plan_undo(&self, entry: &HistoryEntry) -> Result<ChangePlan, CoreError> {
+        let Some(before) = &entry.before else {
+            return Err(CoreError::InvalidInput(
+                "this change had no previous default to return to".into(),
+            ));
+        };
+        let missing = || {
+            CoreError::NotFound(format!(
+                "previous default {:?} is not installed, so this change cannot be undone",
+                before.name
+            ))
+        };
+        let plan =
+            self.plan_change(&entry.key, &before.native_id)
+                .map_err(|error| match error {
+                    CoreError::NotFound(_) => missing(),
+                    other => other,
+                })?;
+        if restore_match(&plan.desired_handler, &before.native_id, false) {
+            Ok(plan)
+        } else {
+            Err(missing())
+        }
+    }
+
     fn doctor_with_home(&self, home: Option<&str>) -> Result<DoctorReport, CoreError> {
         let redact = |value: &mut String| *value = redact_diagnostic(value, home);
         let mut capabilities = self.adapter.capabilities().map_err(|mut error| {
@@ -360,7 +386,7 @@ impl<A: PlatformAdapter> OpenDefaultsService<A> {
     }
 }
 
-fn home_dir() -> Option<String> {
+pub(crate) fn home_dir() -> Option<String> {
     std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).ok()
 }
 

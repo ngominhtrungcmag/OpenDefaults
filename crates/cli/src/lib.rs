@@ -10,6 +10,7 @@ use opendefaults_core::{
     RestoreItem, RestorePlan, RestoreStatus,
 };
 use opendefaults_core::{BrokenHandler, DriftItem, DriftStatus};
+use opendefaults_core::{HistoryLog, HistorySource};
 #[cfg(target_os = "linux")]
 use opendefaults_platform_linux::LinuxAdapter as NativeAdapter;
 #[cfg(target_os = "macos")]
@@ -59,6 +60,9 @@ impl From<&ChangeOutcome> for ExitCode {
 struct Cli {
     #[arg(long, global = true)]
     json: bool,
+    /// Change-history file (default: the per-user data directory).
+    #[arg(long, global = true, value_name = "FILE")]
+    history_file: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -81,6 +85,20 @@ enum Command {
     Set {
         key: String,
         app: String,
+        #[arg(long)]
+        dry_run: bool,
+        /// Confirm changes that affect multiple keys or require a guided system flow.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// List recorded changes, newest first.
+    History {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Change a default back to what a history entry replaced; preview with --dry-run.
+    Undo {
+        id: String,
         #[arg(long)]
         dry_run: bool,
         /// Confirm changes that affect multiple keys or require a guided system flow.
@@ -246,6 +264,11 @@ fn execute<B: BufRead>(
     terminal_input: impl FnOnce() -> Option<B>,
 ) -> Result<ExitCode, CoreError> {
     let json = cli.json;
+    let history = cli
+        .history_file
+        .map(Into::into)
+        .or_else(default_history_path)
+        .map(HistoryLog::new);
     match cli.command {
         Command::Apps(AppsCommand::List { filter }) => {
             let apps = service.list_apps(filter.as_deref())?;
@@ -307,28 +330,67 @@ fn execute<B: BufRead>(
         } => {
             let key = AssociationKey::parse(key)?;
             let plan = service.plan_change(&key, &app)?;
-            let requires_confirmation = plan.native_affected_keys.len() > 1
-                || plan.capability.write == CapabilityLevel::GuidedWrite;
-            if !yes
-                && plan.capability.write != CapabilityLevel::Unsupported
-                && requires_confirmation
-            {
-                confirm_change(&plan, json, out, err, terminal_input())?;
-            } else if requires_confirmation || !plan.warnings.is_empty() {
-                let preview: &mut dyn Write = if json { err } else { &mut *out };
-                print_plan(preview, &plan, "Preview")
-                    .and_then(|()| preview.flush())
-                    .map_err(|error| CoreError::PlatformError(error.to_string()))?;
-            }
-            let result = service.apply_change(&plan)?;
-            render(out, json, &result, |out| {
-                write!(out, "{:?}", result.outcome)?;
-                if let Some(error) = &result.error {
-                    write!(out, " — {error}")?;
+            return apply_planned(
+                service,
+                &plan,
+                yes,
+                json,
+                out,
+                err,
+                terminal_input(),
+                history.as_ref(),
+            );
+        }
+        Command::History { limit } => {
+            let entries: Vec<_> = history
+                .iter()
+                .flat_map(HistoryLog::entries)
+                .take(limit)
+                .collect();
+            render(out, json, &entries, |out| {
+                if entries.is_empty() {
+                    return writeln!(out, "No history yet");
                 }
-                writeln!(out)
+                writeln!(out, "ID\tWhen\tKey\tChange\tOutcome\tSource")?;
+                for e in &entries {
+                    let name = |app: &Option<opendefaults_core::ProfileApp>| {
+                        app.as_ref()
+                            .map_or("none".to_owned(), |app| app.name.clone())
+                    };
+                    writeln!(
+                        out,
+                        "{}\t{}\t{}\t{} -> {}\t{:?}\t{:?}",
+                        e.id,
+                        e.timestamp.format("%Y-%m-%d %H:%M:%S"),
+                        display_key(&e.key),
+                        name(&e.before),
+                        name(&e.after),
+                        e.outcome,
+                        e.source
+                    )?;
+                }
+                Ok(())
             })?;
-            return Ok(ExitCode::from(&result.outcome));
+        }
+        Command::Undo { id, dry_run, yes } => {
+            let log = history
+                .as_ref()
+                .ok_or_else(|| CoreError::NotFound("history is unavailable".into()))?;
+            let plan = service.plan_undo(&log.find(&id)?)?;
+            if dry_run {
+                render(out, json, &plan, |out| print_plan(out, &plan, "Dry run"))?;
+            } else {
+                return apply_planned(
+                    service,
+                    &plan,
+                    yes,
+                    json,
+                    out,
+                    err,
+                    terminal_input(),
+                    history.as_ref(),
+                );
+            }
         }
         Command::Doctor => {
             let report = service.doctor()?;
@@ -368,10 +430,33 @@ fn execute<B: BufRead>(
             }
         }
         Command::Backup(BackupCommand::Restore { restore }) | Command::Import { restore } => {
-            return restore_profile(service, restore, json, out, err, terminal_input());
+            return restore_profile(
+                service,
+                restore,
+                json,
+                out,
+                err,
+                terminal_input(),
+                history.as_ref(),
+            );
         }
     }
     Ok(ExitCode::Success)
+}
+
+/// Per-user history file; unavailable under test so unit tests never touch real user data.
+fn default_history_path() -> Option<std::path::PathBuf> {
+    let var = |name| std::env::var_os(name).map(std::path::PathBuf::from);
+    let dir = if cfg!(test) {
+        None
+    } else if cfg!(windows) {
+        var("APPDATA")
+    } else if cfg!(target_os = "macos") {
+        var("HOME").map(|home| home.join("Library/Application Support"))
+    } else {
+        var("XDG_DATA_HOME").or_else(|| var("HOME").map(|home| home.join(".local/share")))
+    };
+    dir.map(|dir| dir.join("OpenDefaults").join("history.jsonl"))
 }
 
 fn read_profile(path: &str) -> Result<Profile, CoreError> {
@@ -418,6 +503,41 @@ fn print_broken(out: &mut dyn Write, found: &[BrokenHandler]) -> io::Result<()> 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn apply_planned(
+    service: &OpenDefaultsService<impl PlatformAdapter>,
+    plan: &ChangePlan,
+    yes: bool,
+    json: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    terminal_input: Option<impl BufRead>,
+    history: Option<&HistoryLog>,
+) -> Result<ExitCode, CoreError> {
+    let requires_confirmation = plan.native_affected_keys.len() > 1
+        || plan.capability.write == CapabilityLevel::GuidedWrite;
+    if !yes && plan.capability.write != CapabilityLevel::Unsupported && requires_confirmation {
+        confirm_change(plan, json, out, err, terminal_input)?;
+    } else if requires_confirmation || !plan.warnings.is_empty() {
+        let preview: &mut dyn Write = if json { err } else { &mut *out };
+        print_plan(preview, plan, "Preview")
+            .and_then(|()| preview.flush())
+            .map_err(|error| CoreError::PlatformError(error.to_string()))?;
+    }
+    let result = service.apply_change(plan)?;
+    if let Some(history) = history {
+        history.record(HistorySource::Cli, plan, &result);
+    }
+    render(out, json, &result, |out| {
+        write!(out, "{:?}", result.outcome)?;
+        if let Some(error) = &result.error {
+            write!(out, " — {error}")?;
+        }
+        writeln!(out)
+    })?;
+    Ok(ExitCode::from(&result.outcome))
+}
+
 fn restore_profile(
     service: &OpenDefaultsService<impl PlatformAdapter>,
     args: RestoreArgs,
@@ -425,6 +545,7 @@ fn restore_profile(
     out: &mut dyn Write,
     err: &mut dyn Write,
     terminal_input: Option<impl BufRead>,
+    history: Option<&HistoryLog>,
 ) -> Result<ExitCode, CoreError> {
     let mut plan = service.plan_restore(&read_profile(&args.file)?)?;
     let applicable = plan.items.iter().any(|i| i.status == RestoreStatus::Ready);
@@ -443,6 +564,9 @@ fn restore_profile(
             ask_confirmation(out, err, &mut input)?;
         }
         plan = service.apply_restore(&plan);
+        if let Some(history) = history {
+            history.record_restore(&plan);
+        }
     }
     let heading = if args.dry_run { "Dry run" } else { "Restore" };
     render(out, json, &plan, |out| print_restore(out, &plan, heading))?;
@@ -1030,6 +1154,70 @@ mod tests {
             ExitCode::Failed,
             "nothing applicable needs no confirmation: {err}"
         );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn set_records_history_and_undo_returns_to_the_previous_default() {
+        let path = std::env::temp_dir().join(format!("od-history-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let file = path.to_str().unwrap();
+        let verified = || {
+            writable_adapter(CapabilityLevel::DirectWrite, &[]).with_apply_handler(|plan| {
+                Ok(ChangeResult {
+                    outcome: ChangeOutcome::Verified,
+                    observed_after: Some(MockPlatformAdapter::association(
+                        plan.key.clone(),
+                        Some(plan.desired_handler.clone()),
+                    )),
+                    error: None,
+                })
+            })
+        };
+        let (_, out, _) = command_with(&verified, &["history", "--history-file", file]);
+        assert_eq!(out.trim(), "No history yet");
+        let (code, _, _) =
+            command_with(&verified, &["set", ".md", "other", "--history-file", file]);
+        assert_eq!(code, ExitCode::Success);
+        let (_, out, _) = command_with(&verified, &["--json", "history", "--history-file", file]);
+        let entries = json(&out);
+        assert_eq!(entries.as_array().unwrap().len(), 1);
+        assert_eq!(entries[0]["before"]["native_id"], "vscode.desktop");
+        assert_eq!(entries[0]["after"]["native_id"], "other.desktop");
+        assert_eq!(entries[0]["source"], "cli");
+        let id = entries[0]["id"].as_str().unwrap();
+
+        let (code, out, _) = command_with(
+            &verified,
+            &["--json", "undo", id, "--dry-run", "--history-file", file],
+        );
+        assert_eq!(code, ExitCode::Success);
+        assert_eq!(json(&out)["desired_handler"]["native_id"], "vscode.desktop");
+        let (_, out, _) = command_with(&verified, &["--json", "history", "--history-file", file]);
+        assert_eq!(
+            json(&out).as_array().unwrap().len(),
+            1,
+            "dry-run must not record"
+        );
+
+        let (code, _, _) = command_with(&verified, &["undo", id, "--yes", "--history-file", file]);
+        assert_eq!(code, ExitCode::Success);
+        let (_, out, _) = command_with(
+            &verified,
+            &["--json", "history", "--limit", "1", "--history-file", file],
+        );
+        assert_eq!(json(&out).as_array().unwrap().len(), 1);
+        assert_eq!(json(&out)[0]["after"]["native_id"], "vscode.desktop");
+
+        let (code, _, err) = command_with(&verified, &["undo", "missing", "--history-file", file]);
+        assert_eq!(code, ExitCode::Failed, "{err}");
+        // The previous app is gone: a clear error, nothing applied.
+        let (code, _, err) = command_with(
+            MockPlatformAdapter::new,
+            &["undo", id, "--yes", "--history-file", file],
+        );
+        assert_eq!(code, ExitCode::Failed);
+        assert!(err.contains("is not installed"), "{err}");
         std::fs::remove_file(path).unwrap();
     }
 }

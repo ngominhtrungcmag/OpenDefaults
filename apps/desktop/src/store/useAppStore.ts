@@ -38,6 +38,7 @@ interface AppState {
   setCategoryFilter: (category: Category) => void
   setAssociationFilter: (filter: AssociationFilter) => void
   preparePlan: (key: AssociationKey, appQuery: string) => Promise<void>
+  prepareUndo: (id: string) => Promise<void>
   applyPlan: () => Promise<void>
   verify: () => Promise<void>
   openSettings: (key: AssociationKey) => Promise<void>
@@ -81,6 +82,18 @@ export const useAppStore = create<AppState>((set, get) => {
     }
   }
 
+  async function loadPlan(fetchPlan: () => Promise<PreparedPlan>) {
+    if (get().applying || get().verifying || get().planLoading) return
+    const id = ++planRequest
+    set({ preparedPlan: null, planLoading: true, changeResult: null, changeError: null })
+    try {
+      const preparedPlan = await fetchPlan()
+      if (id === planRequest) set({ preparedPlan, planLoading: false })
+    } catch (error) {
+      if (id === planRequest) set({ planLoading: false, changeError: commandError(error) })
+    }
+  }
+
   return {
     route: 'overview', capabilities: null, apps: [], associations: [], doctor: null,
     lastRefreshed: null, loading: true, error: {}, searchQuery: '', categoryFilter: 'All', associationFilter: 'all',
@@ -115,17 +128,8 @@ export const useAppStore = create<AppState>((set, get) => {
       })
       return discovery
     },
-    preparePlan: async (key, appQuery) => {
-      if (get().applying || get().verifying || get().planLoading) return
-      const id = ++planRequest
-      set({ preparedPlan: null, planLoading: true, changeResult: null, changeError: null })
-      try {
-        const preparedPlan = await tauri.planChange(key, appQuery)
-        if (id === planRequest) set({ preparedPlan, planLoading: false })
-      } catch (error) {
-        if (id === planRequest) set({ planLoading: false, changeError: commandError(error) })
-      }
-    },
+    preparePlan: (key, appQuery) => loadPlan(() => tauri.planChange(key, appQuery)),
+    prepareUndo: (id) => loadPlan(() => tauri.planUndo(id)),
     applyPlan: async () => {
       const { preparedPlan, changeResult, changeError } = get()
       if (!preparedPlan || changeResult || changeError) return

@@ -456,7 +456,6 @@ it('persists appearance, follows system changes and identifies unshipped feature
   }
   await user.click(screen.getByRole('link', { name: 'History' }))
   expect(screen.getByRole('heading', { name: 'History' })).toBeInTheDocument()
-  expect(screen.getByText('Planned for v0.5. This feature is unavailable in v0.2.')).toBeInTheDocument()
 })
 
 describe('group default dialog', () => {

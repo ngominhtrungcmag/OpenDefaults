@@ -9,7 +9,7 @@ import { associationLabel, sameAssociationKey } from './lib/presentation'
 import { ApplicationsScreen } from './screens/ApplicationsScreen'
 import { FileTypesScreen } from './screens/FileTypesScreen'
 import { OverviewScreen } from './screens/OverviewScreen'
-import { PlaceholderScreen } from './screens/PlaceholderScreen'
+import { HistoryScreen } from './screens/HistoryScreen'
 import { BackupsScreen } from './screens/BackupsScreen'
 import { ProfilesScreen } from './screens/ProfilesScreen'
 import { ProtocolsScreen } from './screens/ProtocolsScreen'
@@ -80,7 +80,7 @@ export default function App() {
     protocols: <ProtocolsScreen openPicker={openPicker} />,
     profiles: <ProfilesScreen />,
     backups: <BackupsScreen />,
-    history: <PlaceholderScreen name="History" version="v0.5" />,
+    history: <HistoryScreen />,
     settings: <SettingsScreen />,
     setup: <SetupScreen />,
   }
