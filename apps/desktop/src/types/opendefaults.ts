@@ -15,6 +15,11 @@ export interface ChangeResult { outcome: ChangeOutcome; observed_after: Observed
 export interface DiagnosticCheck { name: string; ok: boolean; detail: string }
 export interface DoctorReport { platform: PlatformKind; os_version: string; capabilities: PlatformCapabilities; checks: DiagnosticCheck[]; warnings: string[] }
 export interface PreparedPlan { plan_id: string; plan: ChangePlan }
+export type RestoreStatus = 'Ready' | 'AlreadySet' | 'MissingApp' | 'Conflict' | 'Error'
+export interface RestoreItem { key: AssociationKey; status: RestoreStatus; plan: ChangePlan | null; result: ChangeResult | null; message: string | null }
+export interface RestorePlan { profile_name: string; items: RestoreItem[] }
+export interface PreparedRestore { plan_id: string; plan: RestorePlan }
+export interface BackupInfo { id: string; name: string; created_at: string; entries: number }
 export interface CommandError { code: string; message: string }
 export type Category = 'All' | 'Code' | 'Media' | 'Documents' | 'Archives'
 export type AssociationFilter = 'all' | 'no-default' | 'issues'
