@@ -4,13 +4,13 @@ use std::{
 };
 
 use clap::{Parser, Subcommand};
+use opendefaults_core::{default_history_path, HistoryLog, HistorySource};
 use opendefaults_core::{
     ApplicationRef, AssociationKey, AssociationKind, CapabilityLevel, ChangeOutcome, ChangePlan,
     CoreError, DoctorReport, ObservedAssociation, OpenDefaultsService, PlatformAdapter, Profile,
     RestoreItem, RestorePlan, RestoreStatus,
 };
 use opendefaults_core::{BrokenHandler, DriftItem, DriftStatus};
-use opendefaults_core::{HistoryLog, HistorySource};
 #[cfg(target_os = "linux")]
 use opendefaults_platform_linux::LinuxAdapter as NativeAdapter;
 #[cfg(target_os = "macos")]
@@ -267,7 +267,8 @@ fn execute<B: BufRead>(
     let history = cli
         .history_file
         .map(Into::into)
-        .or_else(default_history_path)
+        // Unit tests must never touch real user data.
+        .or_else(|| default_history_path().filter(|_| !cfg!(test)))
         .map(HistoryLog::new);
     match cli.command {
         Command::Apps(AppsCommand::List { filter }) => {
@@ -442,21 +443,6 @@ fn execute<B: BufRead>(
         }
     }
     Ok(ExitCode::Success)
-}
-
-/// Per-user history file; unavailable under test so unit tests never touch real user data.
-fn default_history_path() -> Option<std::path::PathBuf> {
-    let var = |name| std::env::var_os(name).map(std::path::PathBuf::from);
-    let dir = if cfg!(test) {
-        None
-    } else if cfg!(windows) {
-        var("APPDATA")
-    } else if cfg!(target_os = "macos") {
-        var("HOME").map(|home| home.join("Library/Application Support"))
-    } else {
-        var("XDG_DATA_HOME").or_else(|| var("HOME").map(|home| home.join(".local/share")))
-    };
-    dir.map(|dir| dir.join("OpenDefaults").join("history.jsonl"))
 }
 
 fn read_profile(path: &str) -> Result<Profile, CoreError> {
@@ -1174,12 +1160,11 @@ mod tests {
                 })
             })
         };
-        let (_, out, _) = command_with(&verified, &["history", "--history-file", file]);
+        let (_, out, _) = command_with(verified, &["history", "--history-file", file]);
         assert_eq!(out.trim(), "No history yet");
-        let (code, _, _) =
-            command_with(&verified, &["set", ".md", "other", "--history-file", file]);
+        let (code, _, _) = command_with(verified, &["set", ".md", "other", "--history-file", file]);
         assert_eq!(code, ExitCode::Success);
-        let (_, out, _) = command_with(&verified, &["--json", "history", "--history-file", file]);
+        let (_, out, _) = command_with(verified, &["--json", "history", "--history-file", file]);
         let entries = json(&out);
         assert_eq!(entries.as_array().unwrap().len(), 1);
         assert_eq!(entries[0]["before"]["native_id"], "vscode.desktop");
@@ -1188,28 +1173,28 @@ mod tests {
         let id = entries[0]["id"].as_str().unwrap();
 
         let (code, out, _) = command_with(
-            &verified,
+            verified,
             &["--json", "undo", id, "--dry-run", "--history-file", file],
         );
         assert_eq!(code, ExitCode::Success);
         assert_eq!(json(&out)["desired_handler"]["native_id"], "vscode.desktop");
-        let (_, out, _) = command_with(&verified, &["--json", "history", "--history-file", file]);
+        let (_, out, _) = command_with(verified, &["--json", "history", "--history-file", file]);
         assert_eq!(
             json(&out).as_array().unwrap().len(),
             1,
             "dry-run must not record"
         );
 
-        let (code, _, _) = command_with(&verified, &["undo", id, "--yes", "--history-file", file]);
+        let (code, _, _) = command_with(verified, &["undo", id, "--yes", "--history-file", file]);
         assert_eq!(code, ExitCode::Success);
         let (_, out, _) = command_with(
-            &verified,
+            verified,
             &["--json", "history", "--limit", "1", "--history-file", file],
         );
         assert_eq!(json(&out).as_array().unwrap().len(), 1);
         assert_eq!(json(&out)[0]["after"]["native_id"], "vscode.desktop");
 
-        let (code, _, err) = command_with(&verified, &["undo", "missing", "--history-file", file]);
+        let (code, _, err) = command_with(verified, &["undo", "missing", "--history-file", file]);
         assert_eq!(code, ExitCode::Failed, "{err}");
         // The previous app is gone: a clear error, nothing applied.
         let (code, _, err) = command_with(

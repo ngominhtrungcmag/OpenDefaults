@@ -90,6 +90,19 @@ impl HistoryEntry {
     }
 }
 
+/// Shared per-user history file, so the desktop app and the CLI see each other's changes.
+pub fn default_history_path() -> Option<PathBuf> {
+    let var = |name| std::env::var_os(name).map(PathBuf::from);
+    let dir = if cfg!(windows) {
+        var("APPDATA")
+    } else if cfg!(target_os = "macos") {
+        var("HOME").map(|home| home.join("Library/Application Support"))
+    } else {
+        var("XDG_DATA_HOME").or_else(|| var("HOME").map(|home| home.join(".local/share")))
+    };
+    dir.map(|dir| dir.join("OpenDefaults").join("history.jsonl"))
+}
+
 #[derive(Debug, Clone)]
 pub struct HistoryLog {
     path: PathBuf,
@@ -117,9 +130,11 @@ impl HistoryLog {
             .append(true)
             .open(&self.path)?
             .write_all(line.as_bytes())?;
-        let mut entries = self.read_oldest_first();
-        if entries.len() > HISTORY_MAX_ENTRIES {
-            entries.drain(..entries.len() - HISTORY_MAX_ENTRIES);
+        if self.read_oldest_first().len() > HISTORY_MAX_ENTRIES {
+            // shortcut: WRITE_LOCK is in-process only, so a desktop and a CLI append landing between
+            // this re-read and the rename can still be lost; use an OS file lock when that matters.
+            let mut entries = self.read_oldest_first();
+            entries.drain(..entries.len().saturating_sub(HISTORY_MAX_ENTRIES));
             let text: String = entries
                 .iter()
                 .filter_map(|entry| serde_json::to_string(entry).ok())

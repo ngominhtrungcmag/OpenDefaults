@@ -1,10 +1,14 @@
 //! Change history commands. Undo only builds a normal plan; applying goes through `apply_change`.
-use opendefaults_core::{HistoryEntry, HistoryLog};
+use opendefaults_core::{default_history_path, HistoryEntry, HistoryLog};
 use tauri::{AppHandle, Manager, State, Window};
 
 use super::{AppState, CommandError, NativeAdapter, PreparedPlan};
 
 pub(crate) fn log(app: &AppHandle) -> Result<HistoryLog, CommandError> {
+    // Shared with the CLI; the app data dir is only a fallback.
+    if let Some(path) = default_history_path() {
+        return Ok(HistoryLog::new(path));
+    }
     app.path()
         .app_data_dir()
         .map(|dir| HistoryLog::new(dir.join("history.jsonl")))
