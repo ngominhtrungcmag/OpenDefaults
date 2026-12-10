@@ -252,13 +252,14 @@ h3 { margin-top: var(--space-12); font-size: var(--font-body); }
 .table-toolbar .category-tabs { margin-bottom: 0; }
 .category-tab, .search-field .icon-button, .status-bar .button { min-height: 32px; }
 .category-tab { border-radius: var(--radius-pill); color: var(--muted); font-size: var(--font-control); font-weight: var(--weight-medium); }
-.category-tab[aria-pressed='true'] { background: var(--selected); color: var(--text); font-weight: var(--weight-semibold); }
+.category-tab[aria-selected='true'] { background: var(--selected); color: var(--text); font-weight: var(--weight-semibold); }
 
 .table-card { overflow: hidden; }
 .data-table { width: 100%; table-layout: fixed; background: var(--surface); }
 .data-table thead { background: var(--background); color: var(--muted); font-size: var(--font-caption); }
 .data-table th, .data-table td { padding: var(--space-8) var(--space-16); text-align: left; font-weight: var(--weight-regular); }
 .data-table thead th { height: 40px; font-weight: var(--weight-semibold); }
+.data-table tbody tr:focus-within { background: var(--selected); }
 .data-table tbody tr { height: var(--row-height); border-top: 1px solid var(--border); }
 .association-name { display: flex; align-items: center; gap: var(--space-8); }
 .row-name { font-size: var(--font-body); font-weight: var(--weight-semibold); }

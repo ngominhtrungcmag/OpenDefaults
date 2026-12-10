@@ -1,6 +1,6 @@
 import { AssociationTable } from '../components/AssociationTable'
 import type { OpenPicker } from '../components/AppPicker'
-import { CategoryTabs } from '../components/CategoryTabs'
+import { AssociationFilterTabs, CategoryTabs } from '../components/CategoryTabs'
 import { useAppStore } from '../store/useAppStore'
 import { GroupDefaultButton } from '../components/GroupDefaultDialog'
 import { SearchField } from '../components/SearchField'
@@ -13,6 +13,7 @@ export function FileTypesScreen({ openPicker }: { openPicker: OpenPicker }) {
     <div className="table-toolbar">
       <SearchField label="Search file types" />
       <CategoryTabs />
+      <AssociationFilterTabs />
       <GroupDefaultButton category={category} />
     </div>
     <AssociationTable kind="Extension" openPicker={openPicker} />

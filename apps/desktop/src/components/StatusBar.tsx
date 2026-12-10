@@ -18,7 +18,7 @@ export function StatusBar() {
         </span>
       </div> : <span>{loading ? 'Detecting operating system…' : 'Operating system unavailable'}</span>}
     </div>
-    <div className="refresh-summary">
+    <div className="refresh-summary" aria-live="polite">
       {lastRefreshed && <time dateTime={lastRefreshed} title={new Date(lastRefreshed).toLocaleString()}>
         Last refresh {new Date(lastRefreshed).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
       </time>}
