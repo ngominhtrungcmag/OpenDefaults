@@ -6,7 +6,8 @@ use std::{
 use clap::{Parser, Subcommand};
 use opendefaults_core::{
     ApplicationRef, AssociationKey, AssociationKind, CapabilityLevel, ChangeOutcome, ChangePlan,
-    CoreError, DoctorReport, ObservedAssociation, OpenDefaultsService, PlatformAdapter,
+    CoreError, DoctorReport, ObservedAssociation, OpenDefaultsService, PlatformAdapter, Profile,
+    RestoreItem, RestorePlan, RestoreStatus,
 };
 #[cfg(target_os = "linux")]
 use opendefaults_platform_linux::LinuxAdapter as NativeAdapter;
@@ -85,6 +86,52 @@ enum Command {
     },
     /// Inspect platform capabilities and discovery health.
     Doctor,
+    /// Create or restore a snapshot of current defaults (JSON).
+    #[command(subcommand)]
+    Backup(BackupCommand),
+    /// Export current defaults as a JSON profile (same format as backup).
+    Export {
+        #[command(flatten)]
+        output: OutputArg,
+    },
+    /// Apply a JSON profile; preview with --dry-run (same as backup restore).
+    Import {
+        #[command(flatten)]
+        restore: RestoreArgs,
+    },
+}
+
+#[derive(Subcommand)]
+enum BackupCommand {
+    /// Write a snapshot of current defaults.
+    Create {
+        #[command(flatten)]
+        output: OutputArg,
+    },
+    /// Restore defaults from a snapshot.
+    Restore {
+        #[command(flatten)]
+        restore: RestoreArgs,
+    },
+}
+
+#[derive(clap::Args)]
+struct OutputArg {
+    /// Write to FILE instead of stdout (an existing file is not overwritten).
+    #[arg(long, value_name = "FILE")]
+    output: Option<String>,
+    #[arg(long, default_value = "OpenDefaults snapshot")]
+    name: String,
+}
+
+#[derive(clap::Args)]
+struct RestoreArgs {
+    file: String,
+    #[arg(long)]
+    dry_run: bool,
+    /// Confirm applying the whole profile without prompting.
+    #[arg(long)]
+    yes: bool,
 }
 
 #[derive(Subcommand)]
@@ -277,8 +324,97 @@ fn execute<B: BufRead>(
             let report = service.doctor()?;
             render(out, json, &report, |out| print_doctor(out, &report))?;
         }
+        Command::Backup(BackupCommand::Create { output }) | Command::Export { output } => {
+            let text = service.capture_profile(&output.name)?.to_json()?;
+            match output.output {
+                // create_new: never clobber an existing file.
+                Some(path) => std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .and_then(|mut file| writeln!(file, "{text}"))
+                    .map_err(|error| CoreError::PlatformError(format!("{path}: {error}")))?,
+                None => writeln!(out, "{text}")
+                    .map_err(|error| CoreError::PlatformError(error.to_string()))?,
+            }
+        }
+        Command::Backup(BackupCommand::Restore { restore }) | Command::Import { restore } => {
+            return restore_profile(service, restore, json, out, err, terminal_input());
+        }
     }
     Ok(ExitCode::Success)
+}
+
+fn restore_profile(
+    service: &OpenDefaultsService<impl PlatformAdapter>,
+    args: RestoreArgs,
+    json: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    terminal_input: Option<impl BufRead>,
+) -> Result<ExitCode, CoreError> {
+    const MAX_PROFILE_BYTES: u64 = 8 << 20;
+    let io_error = |error: io::Error| CoreError::PlatformError(format!("{}: {error}", args.file));
+    let file = std::fs::File::open(&args.file).map_err(io_error)?;
+    let mut text = String::new();
+    io::Read::read_to_string(&mut io::Read::take(file, MAX_PROFILE_BYTES + 1), &mut text)
+        .map_err(io_error)?;
+    if text.len() as u64 > MAX_PROFILE_BYTES {
+        return Err(CoreError::InvalidInput("profile file is too large".into()));
+    }
+    let mut plan = service.plan_restore(&Profile::parse(&text)?)?;
+    let applicable = plan.items.iter().any(|i| i.status == RestoreStatus::Ready);
+    if !args.dry_run && applicable {
+        if !args.yes {
+            let Some(mut input) = terminal_input else {
+                render(out, json, &plan, |out| print_restore(out, &plan, "Preview"))?;
+                return Err(CoreError::InvalidInput(
+                    "Restore changes multiple keys; re-run with --yes after reviewing --dry-run"
+                        .into(),
+                ));
+            };
+            render(err, false, &plan, |err| {
+                print_restore(err, &plan, "Preview")
+            })?;
+            ask_confirmation(out, err, &mut input)?;
+        }
+        plan = service.apply_restore(&plan);
+    }
+    let heading = if args.dry_run { "Dry run" } else { "Restore" };
+    render(out, json, &plan, |out| print_restore(out, &plan, heading))?;
+    let ok = plan.items.iter().filter(|item| item.is_ok()).count();
+    Ok(if ok == plan.items.len() {
+        ExitCode::Success
+    } else if ok == 0 {
+        ExitCode::Failed
+    } else {
+        ExitCode::Partial
+    })
+}
+
+fn print_restore(out: &mut dyn Write, plan: &RestorePlan, heading: &str) -> io::Result<()> {
+    writeln!(out, "{heading} for profile {:?}", plan.profile_name)?;
+    for RestoreItem {
+        key,
+        status,
+        plan: change,
+        result,
+        message,
+    } in &plan.items
+    {
+        write!(out, "{}\t{status:?}", display_key(key))?;
+        if let Some(change) = change {
+            write!(out, "\t{}", change.desired_handler.name)?;
+        }
+        if let Some(result) = result {
+            write!(out, "\t{:?}", result.outcome)?;
+        }
+        for note in message.iter().chain(result.iter().flat_map(|r| &r.error)) {
+            write!(out, " — {note}")?;
+        }
+        writeln!(out)?;
+    }
+    Ok(())
 }
 
 fn confirm_change(
@@ -298,6 +434,14 @@ fn confirm_change(
             "Change affects multiple keys or requires guided confirmation; re-run with --yes after reviewing --dry-run".into(),
         ));
     };
+    ask_confirmation(out, err, &mut input)
+}
+
+fn ask_confirmation(
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    input: &mut impl BufRead,
+) -> Result<(), CoreError> {
     let mut answer = String::new();
     out.flush()
         .and_then(|()| write!(err, "Proceed with this change? [y/N] "))
@@ -754,5 +898,33 @@ mod tests {
         assert_eq!(report.os_version, "fixture");
         assert!(report.capabilities.discovery);
         assert!(err.is_empty());
+    }
+
+    #[test]
+    fn backup_round_trips_and_restore_dry_run_is_read_only() {
+        let path = std::env::temp_dir().join(format!("od-backup-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let path_str = path.to_str().unwrap();
+        let (code, _, _) = command(&["backup", "create", "--output", path_str]);
+        assert_eq!(code, ExitCode::Success);
+        let (code, _, err) = command(&["backup", "create", "--output", path_str]);
+        assert_eq!(code, ExitCode::Failed, "must not overwrite: {err}");
+
+        let (code, out, _) = command(&["--json", "backup", "restore", path_str, "--dry-run"]);
+        assert_eq!(code, ExitCode::Success, "{out}");
+        assert!(out.contains("\"AlreadySet\""));
+
+        // Same profile against a machine without the app: reported, exit is partial/failed.
+        let (code, out, _) =
+            command_with(MockPlatformAdapter::new, &["import", path_str, "--dry-run"]);
+        assert_eq!(code, ExitCode::Failed);
+        assert!(out.contains("MissingApp"), "{out}");
+        let (code, _, err) = command_with(MockPlatformAdapter::new, &["import", path_str]);
+        assert_eq!(
+            code,
+            ExitCode::Failed,
+            "nothing applicable needs no confirmation: {err}"
+        );
+        std::fs::remove_file(path).unwrap();
     }
 }
