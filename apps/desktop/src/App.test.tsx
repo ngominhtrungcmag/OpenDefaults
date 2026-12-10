@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest'
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { invoke } from '@tauri-apps/api/core'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -12,6 +12,12 @@ import type {
 } from './types/opendefaults'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
+const events = vi.hoisted(() => ({ handlers: {} as Record<string, (e: { payload: unknown }) => void> }))
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async (name: string, cb: (e: { payload: unknown }) => void) => { events.handlers[name] = cb; return () => {} }),
+}))
+const pickFile = vi.hoisted(() => vi.fn())
+vi.mock('@tauri-apps/plugin-dialog', () => ({ open: pickFile }))
 const ipc = vi.mocked(invoke)
 const native = { __TAURI_INTERNALS__: {} }
 const preview: ApplicationRef = {
@@ -449,4 +455,125 @@ it('persists appearance, follows system changes and identifies unshipped feature
     expect(screen.getByRole('heading', { name })).toBeInTheDocument()
     expect(screen.getByText(`Planned for ${version}. This feature is unavailable in v0.2.`)).toBeInTheDocument()
   }
+})
+
+describe('group default dialog', () => {
+  async function openDialog(user: ReturnType<typeof userEvent.setup>) {
+    render(<App />)
+    await user.click(await screen.findByRole('link', { name: 'File Types' }))
+    await user.click(await screen.findByRole('button', { name: 'Set default for a group…' }))
+    return screen.findByRole('dialog', { name: 'Choose an app for a group of file types' })
+  }
+
+  it('applies the chosen app to every file type in the group and reports the result', async () => {
+    mockPlatform()
+    const user = userEvent.setup()
+    const dialog = await openDialog(user)
+    await user.selectOptions(within(dialog).getByRole('combobox', { name: /Group/ }), 'Media')
+    await user.click(within(dialog).getByRole('option', { name: /Editor/ }))
+    ipc.mockClear()
+    await user.click(within(dialog).getByRole('button', { name: 'Always open Media with Editor' }))
+    expect(await within(dialog).findByText('2 of 2 updated')).toBeInTheDocument()
+    expect(ipc).toHaveBeenCalledWith('plan_change', { key: jpg.key, appQuery: 'com.example.Editor' })
+    expect(ipc).toHaveBeenCalledWith('plan_change', { key: jpeg.key, appQuery: 'com.example.Editor' })
+    expect(ipc.mock.calls.filter(([command]) => command === 'apply_change')).toHaveLength(2)
+  })
+
+  it('reports the file types that failed', async () => {
+    mockPlatform({ outcome: 'Failed' })
+    const user = userEvent.setup()
+    const dialog = await openDialog(user)
+    await user.selectOptions(within(dialog).getByRole('combobox', { name: /Group/ }), 'Media')
+    await user.click(within(dialog).getByRole('option', { name: /Editor/ }))
+    await user.click(within(dialog).getByRole('button', { name: 'Always open Media with Editor' }))
+    expect(await within(dialog).findByText('0 of 2 updated')).toBeInTheDocument()
+    expect(within(dialog).getByText(/\.jpg: Failed/)).toBeInTheDocument()
+  })
+
+  it('selects an application chosen with Other… and rejects one that is not scanned', async () => {
+    mockPlatform()
+    const user = userEvent.setup()
+    const dialog = await openDialog(user)
+    pickFile.mockResolvedValueOnce('/Applications/Unknown.app')
+    await user.click(within(dialog).getByRole('button', { name: 'Other…' }))
+    expect(await within(dialog).findByText(/not in the scanned list/)).toBeInTheDocument()
+    pickFile.mockResolvedValueOnce('/Applications/Editor.app')
+    await user.click(within(dialog).getByRole('button', { name: 'Other…' }))
+    expect(await within(dialog).findByRole('option', { name: /Editor/, selected: true })).toBeInTheDocument()
+  })
+
+  it('is not offered where changes are guided', async () => {
+    mockPlatform({ guided: true })
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(await screen.findByRole('link', { name: 'File Types' }))
+    await screen.findByText('.jpg')
+    expect(screen.queryByRole('button', { name: 'Set default for a group…' })).not.toBeInTheDocument()
+  })
+})
+
+describe('setup screen', () => {
+  function mockSetup(platform: PlatformCapabilities['platform'] = 'MacOs') {
+    mockPlatform({ platform })
+    const base = ipc.getMockImplementation()!
+    ipc.mockImplementation(async (command, args) => command === 'run_setup' || command === 'cancel_setup' ? undefined : base(command, args))
+  }
+
+  it('previews with a dry run and streams the installer output', async () => {
+    mockSetup()
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(await screen.findByRole('link', { name: 'Setup' }))
+    await user.click(screen.getByRole('button', { name: 'Preview (dry run)' }))
+    expect(ipc).toHaveBeenCalledWith('run_setup', { dir: null, mode: 'frontend', profiles: [], ai: null, dryRun: true })
+    act(() => { events.handlers['setup-log']({ payload: 'Mode: frontend' }) })
+    expect(await screen.findByRole('log')).toHaveTextContent('Mode: frontend')
+    act(() => { events.handlers['setup-done']({ payload: 0 }) })
+    expect(await screen.findByText('Finished')).toBeInTheDocument()
+  })
+
+  it('requires a second click to install and reports a failing exit code', async () => {
+    mockSetup()
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(await screen.findByRole('link', { name: 'Setup' }))
+    await user.click(screen.getByRole('radio', { name: /devops/ }))
+    await user.click(screen.getByRole('button', { name: 'Install…' }))
+    expect(ipc).not.toHaveBeenCalledWith('run_setup', expect.anything())
+    await user.click(screen.getByRole('button', { name: 'Confirm install' }))
+    expect(ipc).toHaveBeenCalledWith('run_setup', { dir: null, mode: 'devops', profiles: [], ai: null, dryRun: false })
+    act(() => { events.handlers['setup-done']({ payload: 2 }) })
+    expect(await screen.findByText('Exited with code 2')).toBeInTheDocument()
+  })
+
+  it('needs at least one profile in custom mode and sends the chosen ones', async () => {
+    mockSetup()
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(await screen.findByRole('link', { name: 'Setup' }))
+    await user.click(screen.getByRole('radio', { name: /custom/ }))
+    expect(screen.getByRole('button', { name: 'Preview (dry run)' })).toBeDisabled()
+    await user.click(screen.getByRole('checkbox', { name: 'python' }))
+    await user.click(screen.getByRole('button', { name: 'Preview (dry run)' }))
+    expect(ipc).toHaveBeenCalledWith('run_setup', { dir: null, mode: 'custom', profiles: ['python'], ai: null, dryRun: true })
+  })
+
+  it('shows the start error and is unsupported outside macOS', async () => {
+    mockSetup()
+    const base = ipc.getMockImplementation()!
+    ipc.mockImplementation(async (command, args) => {
+      if (command === 'run_setup') throw { code: 'not_found', message: 'macbook-dev-setup is not installed.' }
+      return base(command, args)
+    })
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(await screen.findByRole('link', { name: 'Setup' }))
+    await user.click(screen.getByRole('button', { name: 'Preview (dry run)' }))
+    expect(await screen.findByText('macbook-dev-setup is not installed.')).toBeInTheDocument()
+    cleanup()
+    mockSetup('Linux')
+    render(<App />)
+    await user.click(await screen.findByRole('link', { name: 'Setup' }))
+    expect(await screen.findByText('MacBook setup is only available on macOS')).toBeInTheDocument()
+  })
 })

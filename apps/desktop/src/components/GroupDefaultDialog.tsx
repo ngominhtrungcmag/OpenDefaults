@@ -45,7 +45,7 @@ function GroupDialog({ initial }: { initial: Category }) {
     if (typeof path !== 'string') return
     const name = path.split('/').pop()!.replace(/\.app$/i, '').toLowerCase()
     const app = apps.find((a) => a.available && a.name.toLowerCase() === name)
-    if (app) { setSelected(app); setNotice('') } else setNotice('That application is not in the scanned list (/Applications, ~/Applications).')
+    if (app) { setSelected(app); setNotice(''); setRecommendedOnly(false); setQuery('') } else setNotice('That application is not in the scanned list (/Applications, ~/Applications).')
   }
 
   async function apply() {
