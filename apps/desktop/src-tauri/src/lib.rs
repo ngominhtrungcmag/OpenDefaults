@@ -6,14 +6,16 @@ use std::{
 
 use opendefaults_core::{
     ApplicationRef, AssociationKey, ChangeOutcome, ChangePlan, ChangeResult, CoreError,
-    DoctorReport, ObservedAssociation, OpenDefaultsService, PlatformAdapter, PlatformCapabilities,
-    PlatformKind, RestorePlan,
+    DoctorReport, HistoryLog, HistorySource, ObservedAssociation, OpenDefaultsService,
+    PlatformAdapter, PlatformCapabilities, PlatformKind, RestorePlan,
 };
 mod backups;
+mod guard;
+mod history;
 mod setup;
 
 use serde::Serialize;
-use tauri::{State, Window};
+use tauri::{AppHandle, State, Window};
 
 #[cfg(target_os = "linux")]
 use opendefaults_platform_linux::LinuxAdapter as NativeAdapter;
@@ -81,7 +83,7 @@ impl<A: PlatformAdapter + 'static> AppState<A> {
         }
     }
 
-    async fn dispatch<T: Send + 'static>(
+    pub(crate) async fn dispatch<T: Send + 'static>(
         &self,
         window_label: &str,
         operation: impl FnOnce(Self) -> Result<T, CommandError> + Send + 'static,
@@ -110,7 +112,10 @@ impl<A: PlatformAdapter + 'static> AppState<A> {
         key: &AssociationKey,
         app_query: &str,
     ) -> Result<PreparedPlan, CommandError> {
-        let plan = self.service.plan_change(key, app_query)?;
+        self.store_plan(self.service.plan_change(key, app_query)?)
+    }
+
+    fn store_plan(&self, plan: ChangePlan) -> Result<PreparedPlan, CommandError> {
         let mut plans = self.pending_plans.lock().map_err(plan_store_error)?;
         let now = Instant::now();
         plans.retain(|_, entry| now.duration_since(entry.created_at) < PLAN_TTL);
@@ -131,7 +136,11 @@ impl<A: PlatformAdapter + 'static> AppState<A> {
         Ok(PreparedPlan { plan_id, plan })
     }
 
-    fn apply_plan(&self, plan_id: &str) -> Result<ChangeResult, CommandError> {
+    fn apply_plan(
+        &self,
+        plan_id: &str,
+        history: Option<&HistoryLog>,
+    ) -> Result<ChangeResult, CommandError> {
         let entry = self
             .pending_plans
             .lock()
@@ -144,7 +153,11 @@ impl<A: PlatformAdapter + 'static> AppState<A> {
                     "The change plan is unavailable; prepare a new plan",
                 )
             })?;
-        Ok(self.service.apply_change(&entry.plan)?)
+        let result = self.service.apply_change(&entry.plan)?;
+        if let Some(history) = history {
+            history.record(HistorySource::Desktop, &entry.plan, &result);
+        }
+        Ok(result)
     }
 
     fn verify(
@@ -273,11 +286,15 @@ async fn plan_change(
 #[tauri::command]
 async fn apply_change(
     window: Window,
+    app: AppHandle,
     plan_id: String,
     state: State<'_, AppState<NativeAdapter>>,
 ) -> Result<ChangeResult, CommandError> {
+    let history = history::log(&app)?;
     state
-        .dispatch(window.label(), move |state| state.apply_plan(&plan_id))
+        .dispatch(window.label(), move |state| {
+            state.apply_plan(&plan_id, Some(&history))
+        })
         .await
 }
 
@@ -324,6 +341,9 @@ pub fn run() -> tauri::Result<()> {
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::new(NativeAdapter::new()))
         .manage(setup::SetupState::default())
+        .manage(guard::GuardState::default())
+        .setup(|app| Ok(guard::setup(app.handle())?))
+        .on_window_event(guard::on_window_event)
         .invoke_handler(tauri::generate_handler![
             get_capabilities,
             list_apps,
@@ -342,6 +362,12 @@ pub fn run() -> tauri::Result<()> {
             backups::plan_restore_file,
             backups::apply_restore,
             backups::export_profile,
+            history::list_history,
+            history::plan_undo,
+            guard::get_guard,
+            guard::set_guard,
+            guard::check_guard_now,
+            guard::plan_restore_drift,
             setup::run_setup,
             setup::cancel_setup
         ])
@@ -412,10 +438,12 @@ mod tests {
         assert_eq!(preview.plan, original_plan);
         preview.plan.desired_handler.native_id = "other.desktop".into();
         let plan_id = preview.plan_id.clone();
-        let result = block_on(state.dispatch("main", move |state| state.apply_plan(&plan_id)));
+        let result =
+            block_on(state.dispatch("main", move |state| state.apply_plan(&plan_id, None)));
         assert_eq!(result.unwrap().outcome, ChangeOutcome::Verified);
         for plan_id in [preview.plan_id, "unknown".into()] {
-            let result = block_on(state.dispatch("main", move |state| state.apply_plan(&plan_id)));
+            let result =
+                block_on(state.dispatch("main", move |state| state.apply_plan(&plan_id, None)));
             assert_eq!(result.unwrap_err().code, "plan_expired");
         }
     }
@@ -439,7 +467,10 @@ mod tests {
                 plans.get_mut(plan_id).unwrap().created_at -= PLAN_TTL;
             }
         }
-        assert_eq!(state.apply_plan(apply).unwrap_err().code, "plan_expired");
+        assert_eq!(
+            state.apply_plan(apply, None).unwrap_err().code,
+            "plan_expired"
+        );
         let new_plan = state.prepare_plan(&key, "editor").unwrap();
         let plans = state.pending_plans.lock().unwrap();
         assert_eq!(plans.len(), PLAN_CAPACITY - 1);

@@ -6,7 +6,7 @@ use std::{
     time::Instant,
 };
 
-use opendefaults_core::{PlatformAdapter, Profile, RestorePlan};
+use opendefaults_core::{HistoryLog, PlatformAdapter, Profile, RestorePlan};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State, Window};
 
@@ -32,7 +32,7 @@ fn io_error(path: &Path) -> impl Fn(io::Error) -> CommandError + '_ {
     move |error| CommandError::new("platform_error", format!("{}: {error}", path.display()))
 }
 
-fn read_profile(path: &Path) -> Result<Profile, CommandError> {
+pub(crate) fn read_profile(path: &Path) -> Result<Profile, CommandError> {
     let mut text = String::new();
     fs::File::open(path)
         .and_then(|file| file.take(MAX_PROFILE_BYTES + 1).read_to_string(&mut text))
@@ -56,7 +56,7 @@ fn info(id: String, profile: &Profile) -> BackupInfo {
 }
 
 // Only canonical UUIDs name snapshot files, so an id can never escape the backup directory.
-fn snapshot_path(dir: &Path, id: &str) -> Result<PathBuf, CommandError> {
+pub(crate) fn snapshot_path(dir: &Path, id: &str) -> Result<PathBuf, CommandError> {
     uuid::Uuid::parse_str(id)
         .ok()
         .filter(|parsed| parsed.to_string() == id)
@@ -100,7 +100,7 @@ fn remove(dir: &Path, id: &str) -> Result<(), CommandError> {
     })
 }
 
-fn backup_dir(app: &AppHandle) -> Result<PathBuf, CommandError> {
+pub(crate) fn backup_dir(app: &AppHandle) -> Result<PathBuf, CommandError> {
     app.path()
         .app_data_dir()
         .map(|dir| dir.join("backups"))
@@ -108,7 +108,10 @@ fn backup_dir(app: &AppHandle) -> Result<PathBuf, CommandError> {
 }
 
 impl<A: PlatformAdapter + 'static> AppState<A> {
-    fn prepare_restore(&self, plan: RestorePlan) -> Result<PreparedRestore, CommandError> {
+    pub(crate) fn prepare_restore(
+        &self,
+        plan: RestorePlan,
+    ) -> Result<PreparedRestore, CommandError> {
         let mut plans = self
             .pending_restores
             .lock()
@@ -126,7 +129,11 @@ impl<A: PlatformAdapter + 'static> AppState<A> {
         Ok(PreparedRestore { plan_id, plan })
     }
 
-    fn apply_prepared_restore(&self, plan_id: &str) -> Result<RestorePlan, CommandError> {
+    fn apply_prepared_restore(
+        &self,
+        plan_id: &str,
+        history: Option<&HistoryLog>,
+    ) -> Result<RestorePlan, CommandError> {
         let (plan, _) = self
             .pending_restores
             .lock()
@@ -139,7 +146,11 @@ impl<A: PlatformAdapter + 'static> AppState<A> {
                     "The restore plan is unavailable; preview the restore again",
                 )
             })?;
-        Ok(self.service.apply_restore(&plan))
+        let report = self.service.apply_restore(&plan);
+        if let Some(history) = history {
+            history.record_restore(&report);
+        }
+        Ok(report)
     }
 }
 
@@ -213,12 +224,14 @@ pub async fn plan_restore_file(
 #[tauri::command]
 pub async fn apply_restore(
     window: Window,
+    app: AppHandle,
     plan_id: String,
     state: State<'_, AppState<NativeAdapter>>,
 ) -> Result<RestorePlan, CommandError> {
+    let history = super::history::log(&app)?;
     state
         .dispatch(window.label(), move |state| {
-            state.apply_prepared_restore(&plan_id)
+            state.apply_prepared_restore(&plan_id, Some(&history))
         })
         .await
 }
@@ -321,7 +334,9 @@ mod tests {
         let prepared = state
             .prepare_restore(state.service.plan_restore(&profile).unwrap())
             .unwrap();
-        let report = state.apply_prepared_restore(&prepared.plan_id).unwrap();
+        let report = state
+            .apply_prepared_restore(&prepared.plan_id, None)
+            .unwrap();
         assert_eq!(report.items.len(), 1);
         assert_ne!(
             report.items[0].result.as_ref().map(|r| r.outcome.clone()),
@@ -329,7 +344,7 @@ mod tests {
         );
         assert_eq!(
             state
-                .apply_prepared_restore(&prepared.plan_id)
+                .apply_prepared_restore(&prepared.plan_id, None)
                 .unwrap_err()
                 .code,
             "plan_expired"

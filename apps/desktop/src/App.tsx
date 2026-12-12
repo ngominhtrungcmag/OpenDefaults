@@ -2,6 +2,7 @@ import * as Dialog from '@radix-ui/react-dialog'
 import { useEffect, useRef, useState } from 'react'
 import { AppPickerDialog, type OpenPicker } from './components/AppPicker'
 import { AppShell } from './components/AppShell'
+import { GuardBanner } from './components/GuardBanner'
 import { StatusMessage } from './components/StatusMessage'
 import { Button } from './components/ui/button'
 import { DialogContent } from './components/ui/dialog'
@@ -9,7 +10,7 @@ import { associationLabel, sameAssociationKey } from './lib/presentation'
 import { ApplicationsScreen } from './screens/ApplicationsScreen'
 import { FileTypesScreen } from './screens/FileTypesScreen'
 import { OverviewScreen } from './screens/OverviewScreen'
-import { PlaceholderScreen } from './screens/PlaceholderScreen'
+import { HistoryScreen } from './screens/HistoryScreen'
 import { BackupsScreen } from './screens/BackupsScreen'
 import { ProfilesScreen } from './screens/ProfilesScreen'
 import { ProtocolsScreen } from './screens/ProtocolsScreen'
@@ -80,12 +81,13 @@ export default function App() {
     protocols: <ProtocolsScreen openPicker={openPicker} />,
     profiles: <ProfilesScreen />,
     backups: <BackupsScreen />,
-    history: <PlaceholderScreen name="History" version="v0.5" />,
+    history: <HistoryScreen />,
     settings: <SettingsScreen />,
     setup: <SetupScreen />,
   }
   return <>
     <AppShell route={route} navigate={goTo} mainRef={main}>
+      <GuardBanner />
       {pendingChange && <StatusMessage
         status={verifying ? 'loading' : changeError ? 'error' : pendingChange.changeResult.outcome}
         title={verifying ? 'Verifying default…' : changeError ? 'Unable to verify the default' : undefined}
